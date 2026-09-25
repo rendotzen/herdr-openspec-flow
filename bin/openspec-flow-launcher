@@ -669,9 +669,13 @@ Session
 
 $intent_block
 
-Start with PHASE 1 (EXPLORE). Route every handoff, verification, approval gate
-and archive through the helper above so the circuit breaker (max $max_loops
-loops) and the flow monitor stay accurate. Do not run the loop by hand.
+Begin with PHASE 0 (OPEN): your first turn is a question, not work — ask the
+human whether to explore first or go straight to propose. Do not read files,
+run commands or write anything before they answer.
+
+Route every handoff, verification, approval gate and archive through the helper
+above so the circuit breaker (max $max_loops loops) and the flow monitor stay
+accurate. Do not run the loop by hand.
 EOF
 )
   jq --argjson n 0 '.status = "running"' "$state_file" > "$state_file.tmp" 2>/dev/null \
