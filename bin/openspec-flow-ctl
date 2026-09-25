@@ -446,7 +446,44 @@ cmd_archive() {  # archive [<change-id>]
   fi
   emit out "archived" "$change archived" --status archived
   state_set '.status = "archived"' >/dev/null 2>&1 || true
-  echo "$out" | jq -r '"archived: \(.changeName // .name // "?")"' 2>/dev/null || echo "archived"
+  echo "$out" | jq -r '"archived: \(.archive.change) -> \(.archive.archivedAs) (specs updated: \(.archive.specsUpdated))"' 2>/dev/null \
+    || echo "archived"
+  return 0
+}
+
+# End of the flow: the implementation verified, so hand the decision to the human
+# rather than archiving unattended. Prints the three real options.
+# Usage: openspec-flow-ctl finish [<change-id>]
+cmd_finish() {
+  need_jq
+  local change="${1:-$(state_get '.change // empty')}"
+  local p; p=$(project_dir)
+  emit system "finish" "verified — awaiting the human: archive, rework, or re-verify" --status awaiting-decision
+  state_set '.status = "awaiting-decision"' >/dev/null 2>&1 || true
+
+  echo "== flow finished =="
+  echo "  change : ${change:-<none recorded>}"
+  if [ -n "$change" ]; then
+    ( cd "$p" && openspec list --json 2>/dev/null \
+        | jq -r --arg c "$change" '.changes[]? | select(.name == $c)
+                 | "  tasks  : \(.completedTasks)/\(.totalTasks) [\(.status)]"' ) 2>/dev/null || true
+  fi
+  cat <<EOF
+
+  Nothing has been archived — that is your call now.
+
+    [1] archive    the implementation is good
+                     -> openspec-flow-ctl archive ${change:-<change>}
+    [2] rework     something is missing or wrong: revise the planning artifacts,
+                   then hand the new tasks to the implementer and verify again
+                     -> openspec-flow-ctl handoff "<what is missing>"
+                        openspec-flow-ctl verify ${change:-<change>}
+    [3] re-verify  just re-run the checks
+                     -> openspec-flow-ctl verify ${change:-<change>}
+
+  Note: 'openspec update' is not a revision step — it regenerates the AI tool
+  instruction files and does not touch this change.
+EOF
   return 0
 }
 
@@ -476,6 +513,7 @@ openspec-flow-ctl — control the OpenSpec orchestrator loop
   handoff <msg> [--timeout MS] [--force]
                               prompt the implementer and wait for it to settle
   note <message>              log implementer progress for the flow monitor
+  finish [<change-id>]        end of flow: offer archive / rework / re-verify
   verify [<change-id>]        run the §3 verification criteria
   archive [<change-id>]       archive a verified change
   gate [<label>]              human approval gate (modes 2 and 3)
@@ -496,6 +534,7 @@ case "$cmd" in
   archive)    cmd_archive "$@" ;;
   gate)       cmd_gate "$@" ;;
   note)       cmd_note "$@" ;;
+  finish)     cmd_finish "$@" ;;
   loop)       cmd_loop "$@" ;;
   event)      cmd_event "$@" ;;
   stall)      cmd_stall "$@" ;;

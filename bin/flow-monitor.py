@@ -55,10 +55,11 @@ ICONS = {
 
 MODE_NAMES = {
     "1": "Fully Autonomous",
-    "2": "Step-by-Step Manual",
+    "2": "Stage-Gated",
     "3": "Hybrid Approval Gate",
     "autonomous": "Fully Autonomous",
     "manual": "Step-by-Step Manual",
+    "stage-gated": "Stage-Gated",
     "hybrid": "Hybrid Approval Gate",
 }
 

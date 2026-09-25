@@ -63,15 +63,62 @@ description = "openspec flow"
 
 ## What the launcher asks
 
-1. **Autonomy mode** — `1` fully autonomous, `2` step-by-step manual, `3` hybrid
-   approval gate (propose, wait for your approval, then run autonomously).
+1. **Autonomy mode**
+   - `1` **Fully autonomous** — agents run with permission prompts bypassed;
+     explore → propose → apply → verify → loop, then the finish menu.
+   - `2` **Stage-gated** — the same, but it confirms after explore, after the
+     proposal, before apply, and after verification.
+   - `3` **Hybrid approval** — confirm after the proposal, then run the
+     apply → verify loop autonomously.
 2. **Agent combo** — six presets over `agy`, `claude`, `codex`, `opencode`.
-3. **Intent** — the change request in plain language.
+3. **Monitor view** — the twin-column sectioned view, or the append-only stream.
+4. **Intent** — the change request in plain language, or blank to have the
+   orchestrator ask.
 
 The launcher then resolves your project, checks it has an OpenSpec root, and
 builds the layout. If the pane you launched from is already running something
 (an editor, another agent), the flow is built in a **new tab of the same
 workspace** instead of overwriting your work.
+
+### Permissions (YOLO)
+
+In mode `1` the agents are launched with their CLI's own permission bypass, so
+an autonomous run never stalls on an approval dialog. The flag per kind, taken
+from each CLI's `--help`:
+
+| Kind | Flag |
+| --- | --- |
+| `claude` | `--dangerously-skip-permissions` |
+| `agy` | `--dangerously-skip-permissions` |
+| `codex` | `--dangerously-bypass-approvals-and-sandbox` |
+| `opencode` | `--auto` |
+
+Modes `2` and `3` keep normal prompts, since the human is in the loop there.
+`--yolo` forces it on for any mode and `--no-yolo` forces it off. The launcher
+prints the exact flags it is about to use before it starts anything, and records
+a `permissions` event in the flow log.
+
+`codex`'s flag is documented by its authors as "intended solely for running in
+environments that are externally sandboxed". Herdr panes are not sandboxed,
+and the implementer edits your real repository — treat that pair accordingly.
+
+### The finish step
+
+Verification passing does **not** archive the change. The orchestrator runs:
+
+```bash
+"$OPENSPEC_FLOW_CTL" finish <change>
+```
+
+and then acts on your answer:
+
+1. **archive** — satisfied; `openspec archive <change>` (the only archiving path)
+2. **rework** — it revises the planning artifacts, adds tasks, hands them back
+   to the implementer and verifies again
+3. **re-verify** — just re-run the checks
+
+Note that `openspec update` is **not** a revision step: it regenerates the AI
+tool instruction files and does not touch a change.
 
 | Flag | Effect |
 | --- | --- |
@@ -80,6 +127,7 @@ workspace** instead of overwriting your work.
 | `--cwd <path>` `--caller-pane <id>` | override what gets resolved |
 | `--max-loops <n>` | circuit-breaker cap (default 5) |
 | `--no-monitor` | skip the monitor pane |
+| `--yolo` / `--no-yolo` | force permission bypass on/off (default: on for mode 1) |
 | `--monitor-view grouped\|stream` | sectioned twin-column view (**default**) or one append-only arrow stream |
 | `--yes` | skip the confirmation prompt |
 | `--dry-run` | print the plan, touch nothing |
