@@ -20,17 +20,21 @@
 #   --agent <name>  acting agent name
 #   --data <json>   extra structured payload (must be a JSON object)
 #   --status <s>    session status to stamp, e.g. running|verifying|archived
+#   --handoff       mark this event as a cross-agent handoff, so a sectioned
+#                   viewer can draw it as a directional arrow between the two
+#                   agents instead of filing it under one of them
 #
 # Exit: 0 on write, 2 on usage error. Never fails the caller's flow.
 set -uo pipefail
 
 usage() {
-  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+  # Print the leading comment block only, stopping at the first code line.
+  awk 'NR > 1 { if (/^#/) { sub(/^# ?/, ""); print; next } else exit }' "$0"
   exit "${1:-0}"
 }
 
 direction="" label="" message=""
-log_path="" agent="" data="{}" status=""
+log_path="" agent="" data="{}" status="" handoff=0
 positional=0
 
 while [ $# -gt 0 ]; do
@@ -40,6 +44,7 @@ while [ $# -gt 0 ]; do
     --agent)   agent="${2:-}";    shift 2 ;;
     --data)    data="${2:-}";     shift 2 ;;
     --status)  status="${2:-}";   shift 2 ;;
+    --handoff) handoff=1;         shift ;;
     --)        shift; break ;;
     -*)        echo "event-emitter: unknown option $1" >&2; usage 2 ;;
     *)
@@ -89,12 +94,14 @@ if ! jq -cn \
       --arg agent "$agent" \
       --arg status "$status" \
       --argjson data "$data" \
+      --argjson handoff "$handoff" \
       '{
          ts: $ts, iso: $iso, direction: $direction, label: $label,
          message: $message, data: $data
        }
-       + (if $agent  != "" then {agent:  $agent}  else {} end)
-       + (if $status != "" then {status: $status} else {} end)' >> "$log_path" 2>/dev/null; then
+       + (if $agent   != "" then {agent:  $agent}  else {} end)
+       + (if $status  != "" then {status: $status} else {} end)
+       + (if $handoff == 1 then {handoff: true}   else {} end)' >> "$log_path" 2>/dev/null; then
   # Structured write failed (bad --data, unwritable log). Fall back to a
   # plain-text line so the human still sees the event on the monitor.
   printf '[%s] %s (%s): %s\n' "$now_ts" "$direction" "$label" "$message" >> "$log_path" 2>/dev/null || true

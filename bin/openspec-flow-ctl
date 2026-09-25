@@ -241,8 +241,9 @@ EOF
   fi
 
   n=$((n + 1))
-  emit out "loop #$n" "$impl" --agent "$(orch_agent)" --data "$(jq -cn --arg m "$msg" '{handoff:$m}')" \
-    || emit out "loop #$n" "$impl"
+  emit out "loop #$n" "$impl" --agent "$(orch_agent)" --handoff \
+    --data "$(jq -cn --arg m "$msg" '{prompt:$m}')" \
+    || emit out "loop #$n" "$impl" --handoff
 
   local out rc err
   local cmd=("$HERDR" agent prompt "$impl" "$msg" --wait)
@@ -257,7 +258,7 @@ EOF
     [ -n "$ecode" ] || ecode=$(grep -o '"code"[[:space:]]*:[[:space:]]*"[a-z_]*"' "$err" 2>/dev/null | head -1 | sed 's/.*"\([a-z_]*\)"/\1/')
     case "$ecode" in
       agent_blocked)
-        emit in "blocked" "needs human input" --status blocked
+        emit in "blocked" "needs human input" --status blocked --handoff
         state_set '.status = "blocked"' >/dev/null 2>&1 || true
         echo "BLOCKED: $impl is waiting for approval. Inspect it, then answer deliberately:" >&2
         echo "  $HERDR agent read $impl --source recent-unwrapped --lines 80" >&2
@@ -280,7 +281,7 @@ EOF
 
   local st; st=$(jq -r '.result.agent.agent_status // "?"' <<<"$out" 2>/dev/null)
   if [ "$st" = "blocked" ]; then
-    emit in "blocked" "needs human input" --status blocked
+    emit in "blocked" "needs human input" --status blocked --handoff
     state_set '.status = "blocked"' >/dev/null 2>&1 || true
     echo "BLOCKED: $impl settled at an approval dialog. Inspect and answer:" >&2
     echo "  $HERDR agent read $impl --source recent-unwrapped --lines 80" >&2
@@ -290,7 +291,7 @@ EOF
   # Only a settled cycle burns a loop: a transfer failure must not consume the
   # circuit breaker's budget, or a flaky prompt would exhaust the cap on its own.
   state_set --argjson n "$n" '.loop = $n' >/dev/null 2>&1 || true
-  emit in "completed" "verifying…" --agent "$impl"
+  emit in "completed" "verifying…" --agent "$impl" --handoff
   state_set '.status = "verifying"' >/dev/null 2>&1 || true
   echo "implementer settled: $st"
   return 0
@@ -387,6 +388,17 @@ cmd_verify() {
   return 1
 }
 
+# Log implementer progress for the flow monitor. The implementer calls this as
+# it completes tasks so the implementer column of the sectioned view carries real
+# content; without it the log only ever records that the implementer settled.
+# Usage: openspec-flow-ctl note <message>
+cmd_note() {
+  [ $# -ge 1 ] || die "usage: openspec-flow-ctl note <message>"
+  local msg="$*"
+  emit in "progress" "$msg" --agent "$(impl_agent)"
+  echo "noted: $msg"
+}
+
 cmd_gate() {  # gate [<label>]
   local label="${1:-proposal}"
   emit gate "$label" "waiting for human approval" --status awaiting-approval
@@ -463,6 +475,7 @@ openspec-flow-ctl — control the OpenSpec orchestrator loop
   set-change <change-id>      record the active change in session state
   handoff <msg> [--timeout MS] [--force]
                               prompt the implementer and wait for it to settle
+  note <message>              log implementer progress for the flow monitor
   verify [<change-id>]        run the §3 verification criteria
   archive [<change-id>]       archive a verified change
   gate [<label>]              human approval gate (modes 2 and 3)
@@ -482,6 +495,7 @@ case "$cmd" in
   verify)     cmd_verify "$@" ;;
   archive)    cmd_archive "$@" ;;
   gate)       cmd_gate "$@" ;;
+  note)       cmd_note "$@" ;;
   loop)       cmd_loop "$@" ;;
   event)      cmd_event "$@" ;;
   stall)      cmd_stall "$@" ;;

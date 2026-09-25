@@ -37,6 +37,11 @@ Confirm the session before you start:
 jq -r '.intent' "$OPENSPEC_FLOW_STATE"
 ```
 
+**If the intent is empty**, the launcher was run without one. Ask the human what
+they want to build — in this pane, using your question tool if you have one —
+before doing anything else. Nothing has been written yet (`openspec new change`
+is PHASE 2), so there is nothing to undo. Do not start PHASE 2 without an answer.
+
 ## Ground truth: OpenSpec 1.6 command surface
 
 These are the real commands (verified against OpenSpec 1.6.0). There is no
@@ -128,6 +133,9 @@ Hand the change to the implementer and block until it settles:
 - Implement the code changes for each task.
 - Tick off each finished task in tasks.md: change \`- [ ] X.Y\` to \`- [x] X.Y\`.
 - Run the project's tests and linters.
+- Log progress for the flow monitor as you go, so the human watching the
+  monitor pane can see what you are doing:
+  \`$OPENSPEC_FLOW_CTL note \"X.Y <what you just finished>\"\`
 - Do not edit proposal.md, design.md or specs/ — those are the orchestrator's.
 - When finished, report: tasks completed, files changed, and the exact test/lint output."
 ```

@@ -25,8 +25,12 @@ EMITTER="$PLUGIN_ROOT/scripts/event-emitter.sh"
 SKILL_MD="$PLUGIN_ROOT/skills/openspec-orchestrator/SKILL.md"
 HERDR="${HERDR_BIN_PATH:-herdr}"
 
-ORCH_AGENT="orchestrator"
-IMPL_AGENT="implementer"
+# Base names are deliberately distinctive: Herdr requires an agent name to be
+# unique among *live* agents, and a user's own workflow may already own the
+# obvious "orchestrator"/"implementer" names. pick_agent_name below adds a
+# numeric suffix if even these are taken.
+ORCH_AGENT="osflow-orchestrator"
+IMPL_AGENT="osflow-implementer"
 
 MAX_LOOPS_DEFAULT=5
 
@@ -34,15 +38,17 @@ die() { echo "openspec-flow: $*" >&2; exit 2; }
 
 # ------------------------------------------------------------------ input ---
 
-mode_num=""; preset_num=""; intent=""; max_loops="$MAX_LOOPS_DEFAULT"
+mode_num=""; preset_num=""; intent=""; intent_set=0; max_loops="$MAX_LOOPS_DEFAULT"
 dry_run=0; assume_yes=0; want_monitor=1; project_arg=""; caller_arg=""
+monitor_view="stream"     # stream | grouped
 init_mode="ask"          # ask | yes | no
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --mode)        mode_num="${2:-}"; shift 2 ;;
     --preset)      preset_num="${2:-}"; shift 2 ;;
-    --intent)      intent="${2:-}"; shift 2 ;;
+    --intent)      intent="${2:-}"; intent_set=1; shift 2 ;;
+    --monitor-view) monitor_view="${2:-stream}"; shift 2 ;;
     --max-loops)   max_loops="${2:-}"; shift 2 ;;
     --cwd)         project_arg="${2:-}"; shift 2 ;;
     --caller-pane) caller_arg="${2:-}"; shift 2 ;;
@@ -161,16 +167,17 @@ EOF
   esac
 }
 
-if [ -z "$mode_num" ] || [ -z "$preset_num" ] || [ -z "$intent" ]; then
+if [ -z "$mode_num" ] || [ -z "$preset_num" ] || [ "$intent_set" != 1 ]; then
   if [ "$tty_ok" != 1 ]; then
-    die "no TTY and missing configuration — pass --mode, --preset and --intent"
+    die "no TTY and missing configuration — pass --mode, --preset and --intent (use --intent '' to have the orchestrator ask)"
   fi
   banner
   [ -n "$mode_num" ]   || ask_mode
   [ -n "$preset_num" ] || ask_preset
-  if [ -z "$intent" ]; then
-    printf '\n  Change / feature intent\n  > ' >&2
+  if [ "$intent_set" != 1 ]; then
+    printf '\n  Change / feature intent\n  (blank = the orchestrator will ask you in its pane)\n  > ' >&2
     read -r intent || intent=""
+    intent_set=1
   fi
 fi
 
@@ -191,7 +198,43 @@ case "$preset_num" in
   *) die "invalid --preset '$preset_num' (expected 1-6)" ;;
 esac
 
-[ -n "$intent" ] || die "an intent is required (empty change request)"
+# A blank intent is allowed. The orchestrator then interviews the human in its
+# own pane before it can derive a change name; nothing is written before that,
+# because PHASE 1 (explore) is read-only and `openspec new change` comes later.
+has_intent=1
+[ -n "$intent" ] || has_intent=0
+if [ "$has_intent" = 0 ] && [ "$mode_num" = 1 ]; then
+  echo "  note: no intent given and mode 1 is autonomous, so the flow will start" >&2
+  echo "        and immediately stop to ask you what to build in the orchestrator pane." >&2
+fi
+
+case "$monitor_view" in
+  stream|grouped) ;;
+  *) die "invalid --monitor-view '$monitor_view' (expected stream or grouped)" ;;
+esac
+
+# Resolve the agent names now, before the panes and their environment are built,
+# so the env vars, the session state and `agent start` all agree on one name.
+pick_agent_name() {
+  # Separate statements on purpose: bash declares every name in a single `local`
+  # before running the assignments, so `local base="$1" candidate="$base"`
+  # trips `set -u` on an unbound $base.
+  local base="$1"
+  local candidate="$base"
+  local n=0
+  while "$HERDR" agent get "$candidate" >/dev/null 2>&1; do
+    n=$((n + 1))
+    [ "$n" -gt 50 ] && break      # give up; start_agent reports the collision
+    candidate="${base}-${n}"
+  done
+  printf '%s\n' "$candidate"
+}
+
+if [ "$dry_run" != 1 ]; then
+  ORCH_AGENT=$(pick_agent_name "$ORCH_AGENT")
+  IMPL_AGENT=$(pick_agent_name "$IMPL_AGENT")
+fi
+
 case "$max_loops" in
   ''|*[!0-9]*) die "--max-loops must be a positive integer" ;;
 esac
@@ -333,10 +376,11 @@ plan() {
 
   mode      : $mode_num ($mode_name)
   preset    : $preset_num  →  $orch_kind (orchestrator)  |  $impl_kind (implementer)
-  intent    : $intent
+  intent    : ${intent:-(none — the orchestrator will ask)}
   workspace : ${workspace:-<focused>}
+  agents    : $ORCH_AGENT ($orch_kind) | $IMPL_AGENT ($impl_kind)
   openspec  : $openspec_root
-  topology  : orchestrator | implementer  over  full-width monitor
+  topology  : orchestrator | implementer  over  full-width monitor ($monitor_view)
   base pane : $caller$([ "$new_tab" = 1 ] && echo "  (busy → new tab created)" || echo "  (free → becomes orchestrator)")
   state     : $state_file
   log       : $log_file
@@ -421,8 +465,8 @@ jq -n \
   --argjson mode_num "$mode_num" \
   --argjson preset "$preset_num" \
   --arg intent "$intent" \
-  --arg orch_kind "$orch_kind" --arg orch_pane "$orch_pane" \
-  --arg impl_kind "$impl_kind" --arg impl_pane "$impl_pane" \
+  --arg orch_kind "$orch_kind" --arg orch_pane "$orch_pane" --arg orch_agent "$ORCH_AGENT" \
+  --arg impl_kind "$impl_kind" --arg impl_pane "$impl_pane" --arg impl_agent "$IMPL_AGENT" \
   --arg monitor_pane "$monitor_pane" \
   --arg log "$log_file" --arg state "$state_file" --arg ctl "$CTL" \
   --argjson max_loops "$max_loops" \
@@ -431,8 +475,8 @@ jq -n \
      cwd: $cwd,
      mode: $mode, mode_num: $mode_num, preset: $preset,
      intent: $intent,
-     orchestrator: {agent: "orchestrator", kind: $orch_kind, pane: $orch_pane},
-     implementer:  {agent: "implementer",  kind: $impl_kind,  pane: $impl_pane},
+     orchestrator: {agent: $orch_agent, kind: $orch_kind, pane: $orch_pane},
+     implementer:  {agent: $impl_agent,  kind: $impl_kind,  pane: $impl_pane},
      monitor:      (if $monitor_pane == "" then null else {pane: $monitor_pane} end),
      change: "",
      loop: 0, max_loops: $max_loops,
@@ -443,12 +487,18 @@ jq -n \
 : > "$log_file"
 emit() { bash "$EMITTER" "$1" "$2" "$3" --log "$log_file" ${4:+--status "$4"} 2>/dev/null || true; }
 
-emit system "session" "mode=$mode_name preset=$preset_num orch=$orch_kind impl=$impl_kind" "starting"
+emit system "session" "mode=$mode_name preset=$preset_num orch=$ORCH_AGENT/$orch_kind impl=$IMPL_AGENT/$impl_kind" "starting"
 
 # ------------------------------------------------------------------- monitor
 
 if [ -n "$monitor_pane" ]; then
   mon_cmd="$(printf '%q' "$(command -v python3)") $(printf '%q' "$MONITOR") --log $(printf '%q' "$log_file") --state $(printf '%q' "$state_file")"
+  # "stream" stays the default: the sectioned view redraws in place, which costs
+  # scrollback over a long run. The log is append-only either way, so the other
+  # view can be run against it at any time.
+  if [ "$monitor_view" = "grouped" ]; then
+    mon_cmd="$mon_cmd --grouped"
+  fi
   if hdr pane run "$monitor_pane" "$mon_cmd"; then
     :
   else
@@ -460,31 +510,54 @@ fi
 # -------------------------------------------------------------------- agents
 
 # `agent start` requires the pane to be at an interactive shell prompt and can
-# race a freshly created split, so retry briefly instead of failing the flow.
+# race a freshly created split, so retry briefly. Errors that a retry cannot fix
+# are returned immediately with their code so start_one can explain them.
 start_agent() {
-  local name="$1" kind="$2" pane="$3" attempt=1 out=""
+  local name="$1" kind="$2" pane="$3" attempt=1 out="" code=""
   while [ "$attempt" -le 3 ]; do
     out=$("$HERDR" agent start "$name" --kind "$kind" --pane "$pane" --timeout 60000 2>&1)
     if [ $? -eq 0 ]; then
       printf '%s' "$out"
       return 0
     fi
-    sleep 2
-    attempt=$((attempt + 1))
+    code=$(printf '%s' "$out" | jq -r '.error.code // empty' 2>/dev/null)
+    case "$code" in
+      agent_name_taken|agent_not_ready|agent_blocked|agent_pane_busy)
+        printf '%s' "$out"; return 1 ;;
+      *)
+        sleep 2; attempt=$((attempt + 1)) ;;
+    esac
   done
   printf '%s' "$out"
   return 1
 }
 
 start_one() {
-  local name="$1" kind="$2" pane="$3" role="$4" out
+  local name="$1" kind="$2" pane="$3" role="$4" out code
   if out=$(start_agent "$name" "$kind" "$pane"); then
     emit system "agent-up" "$role $name ($kind) ready in $pane" "starting"
     return 0
   fi
-  emit system "agent-failed" "$role $name ($kind) failed to start in $pane" "error"
-  echo "openspec-flow: $role agent '$name' ($kind) failed to start in $pane" >&2
-  echo "$out" | head -c 400 >&2; echo >&2
+  code=$(printf '%s' "$out" | jq -r '.error.code // empty' 2>/dev/null)
+  case "$code" in
+    agent_name_taken)
+      emit system "agent-name-taken" "$role name '$name' is already used by another live agent" "error"
+      echo "openspec-flow: the agent name '$name' is already taken." >&2
+      echo "  Close that other agent, or pick names via the launcher again." >&2 ;;
+    agent_not_ready|agent_blocked)
+      # The agent launched but is sitting at a first-run / approval dialog.
+      # Only a human can clear it, so this is not a retryable failure.
+      emit system "agent-blocked" "$role $name ($kind) stopped at a startup dialog in $pane" "error"
+      echo "openspec-flow: $role '$name' ($kind) stopped at a startup dialog in $pane." >&2
+      echo "  Open that pane, answer the prompt, then start the agent yourself." >&2 ;;
+    agent_pane_busy)
+      emit system "agent-failed" "$role pane $pane is not an available shell" "error"
+      echo "openspec-flow: $role pane $pane is not an available shell." >&2 ;;
+    *)
+      emit system "agent-failed" "$role $name ($kind) failed to start in $pane" "error"
+      echo "openspec-flow: $role agent '$name' ($kind) failed to start in $pane" >&2 ;;
+  esac
+  printf '%s' "$out" | head -c 300 >&2; echo >&2
   return 1
 }
 
@@ -495,6 +568,16 @@ if start_one "$IMPL_AGENT" "$impl_kind" "$impl_pane" "IMPLEMENTER";  then impl_o
 # ------------------------------------------------------------------- kickoff
 
 if [ "$orch_ok" = 1 ]; then
+  if [ "$has_intent" = 1 ]; then
+    intent_block="Intent
+  $intent"
+  else
+    intent_block="Intent
+  (none given) FIRST ask the human what they want to build — they answer in
+  this pane — then derive the change name from their answer. Do not start
+  PHASE 2 until you have it."
+  fi
+
   kickoff=$(cat <<EOF
 OpenSpec Flow kickoff — you are the ORCHESTRATOR (planner).
 
@@ -509,8 +592,7 @@ Session
   state:       $state_file
   event log:   $log_file
 
-Intent
-  $intent
+$intent_block
 
 Start with PHASE 1 (EXPLORE). Route every handoff, verification, approval gate
 and archive through the helper above so the circuit breaker (max $max_loops
@@ -527,7 +609,11 @@ EOF
     echo "openspec-flow: WARNING — could not deliver the kickoff prompt." >&2
     echo "  The agents are running; prompt the orchestrator pane manually." >&2
   else
-    emit out "explore" "kickoff delivered — intent: \"$intent\"" "running"
+    if [ "$has_intent" = 1 ]; then
+      emit out "explore" "kickoff delivered — intent: \"$intent\"" "running"
+    else
+      emit out "explore" "kickoff delivered — no intent given; the orchestrator will ask" "running"
+    fi
   fi
 fi
 
