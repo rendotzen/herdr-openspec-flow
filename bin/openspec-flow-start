@@ -72,29 +72,27 @@ need_herdr
 project=$(resolve_project_dir)
 [ -d "$project" ] || die "resolved project directory does not exist: $project"
 
-# The popup is a singleton session resource and does not receive HERDR_PANE_ID,
-# so pass the caller's identity through the environment for the launcher.
+# The popup is a singleton session resource: it receives no HERDR_PANE_ID, and
+# it accepts neither --workspace nor --cwd — popups always target the active
+# pane, and --cwd would move the working directory off the plugin root, which
+# breaks this pane's relative command (`bash bin/openspec-flow-launcher`).
+# The project and the caller's identity therefore travel in the environment.
 open_args=(
   plugin pane open
   --plugin openspec-flow
   --entrypoint launcher
   --placement popup
-  --cwd "$project"
   --env "OPENSPEC_FLOW_CWD=$project"
   --env "OPENSPEC_FLOW_CALLER_PANE=${HERDR_PANE_ID:-}"
   --env "OPENSPEC_FLOW_WORKSPACE=${HERDR_WORKSPACE_ID:-}"
 )
-
-if [ -n "${HERDR_WORKSPACE_ID:-}" ]; then
-  open_args+=(--workspace "$HERDR_WORKSPACE_ID")
-fi
 
 if [ "$dry_run" = 1 ]; then
   echo "project dir : $project"
   echo "context cwd : $(printf '%s' "${HERDR_PLUGIN_CONTEXT_JSON:-}" | jq -r '.focused_pane_cwd // "(none)"' 2>/dev/null || echo '(no jq)') "
   echo "caller pane : ${HERDR_PANE_ID:-<none>}"
   echo "workspace   : ${HERDR_WORKSPACE_ID:-<none>}"
-  echo "would run   : $HERDR ${open_args[*]}"
+  echo "popup cmd   : $HERDR ${open_args[*]}"
   exit 0
 fi
 

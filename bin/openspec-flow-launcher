@@ -87,7 +87,23 @@ need jq
 
 # ------------------------------------------------------------ project + root
 
-project="${project_arg:-${OPENSPEC_FLOW_CWD:-$PWD}}"
+# Resolve the project directory. In a popup pane this process's cwd is the
+# *plugin* directory and HERDR_PANE_ID is unset, so $PWD is not the user's
+# project: prefer the flag, then our own env, then Herdr's injected context
+# (which carries the underlying tiled pane), and only then $PWD.
+resolve_project_arg() {
+  if [ -n "$project_arg" ]; then printf '%s\n' "$project_arg"; return; fi
+  if [ -n "${OPENSPEC_FLOW_CWD:-}" ]; then printf '%s\n' "$OPENSPEC_FLOW_CWD"; return; fi
+  if [ -n "${HERDR_PLUGIN_CONTEXT_JSON:-}" ] && command -v jq >/dev/null 2>&1; then
+    local from_ctx
+    from_ctx=$(printf '%s' "$HERDR_PLUGIN_CONTEXT_JSON" 2>/dev/null \
+      | jq -r '.focused_pane_cwd // .workspace_cwd // empty' 2>/dev/null || true)
+    if [ -n "$from_ctx" ]; then printf '%s\n' "$from_ctx"; return; fi
+  fi
+  printf '%s\n' "$PWD"
+}
+
+project=$(resolve_project_arg)
 project=$(cd -- "$project" 2>/dev/null && pwd) || die "cannot use project directory '$project'"
 
 # The OpenSpec root is resolved — and, when absent, created — *after* the menu,
