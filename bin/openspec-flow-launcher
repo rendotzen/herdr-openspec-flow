@@ -1,0 +1,433 @@
+#!/usr/bin/env bash
+# openspec-flow-launcher — interactive menu and 3-pane topology builder.
+#
+# Runs inside a Herdr popup pane (see bin/openspec-flow-start). It gathers the
+# §2 configuration, then builds:
+#
+#   +---------------------------+---------------------------+
+#   | ORCHESTRATOR (planner)    | IMPLEMENTER (worker)      |   <- top pair
+#   +---------------------------+---------------------------+
+#   | FLOW MONITOR (full width ASCII stream)                |   <- bottom
+#   +-------------------------------------------------------+
+#
+# Geometry note (verified against herdr 0.9.1): `pane split --ratio` is the
+# fraction kept by the pane being split, and the new pane occupies the rest.
+# So `split <pane> down --ratio 0.7` leaves that pane 70% tall on top and puts
+# the new pane below it at 30%. Splitting the *top* pane right then yields the
+# full-width bottom pane the design calls for.
+set -uo pipefail
+
+SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+PLUGIN_ROOT=$(cd -- "$SELF_DIR/.." && pwd)
+MONITOR="$SELF_DIR/flow-monitor.py"
+CTL="$SELF_DIR/openspec-flow-ctl"
+EMITTER="$PLUGIN_ROOT/scripts/event-emitter.sh"
+SKILL_MD="$PLUGIN_ROOT/skills/openspec-orchestrator/SKILL.md"
+HERDR="${HERDR_BIN_PATH:-herdr}"
+
+ORCH_AGENT="orchestrator"
+IMPL_AGENT="implementer"
+
+MAX_LOOPS_DEFAULT=5
+
+die() { echo "openspec-flow: $*" >&2; exit 2; }
+
+# ------------------------------------------------------------------ input ---
+
+mode_num=""; preset_num=""; intent=""; max_loops="$MAX_LOOPS_DEFAULT"
+dry_run=0; assume_yes=0; want_monitor=1; project_arg=""; caller_arg=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --mode)        mode_num="${2:-}"; shift 2 ;;
+    --preset)      preset_num="${2:-}"; shift 2 ;;
+    --intent)      intent="${2:-}"; shift 2 ;;
+    --max-loops)   max_loops="${2:-}"; shift 2 ;;
+    --cwd)         project_arg="${2:-}"; shift 2 ;;
+    --caller-pane) caller_arg="${2:-}"; shift 2 ;;
+    --dry-run)     dry_run=1; shift ;;
+    --yes|-y)      assume_yes=1; shift ;;
+    --no-monitor)  want_monitor=0; shift ;;
+    -h|--help)     sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *)             die "unknown option: $1 (try --help)" ;;
+  esac
+done
+
+# ------------------------------------------------------------------ preflight
+
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 is required but was not found on PATH"; }
+need openspec
+need python3
+need jq
+[ "$dry_run" = 1 ] || need "$HERDR"
+
+# ------------------------------------------------------------ project + root
+
+project="${project_arg:-${OPENSPEC_FLOW_CWD:-$PWD}}"
+project=$(cd -- "$project" 2>/dev/null && pwd) || die "cannot use project directory '$project'"
+
+openspec_root=""
+d="$project"
+while [ -n "$d" ] && [ "$d" != "/" ]; do
+  if [ -d "$d/openspec" ]; then openspec_root="$d"; break; fi
+  d=$(dirname -- "$d")
+done
+if [ -z "$openspec_root" ]; then
+  echo "openspec-flow: no OpenSpec root found from $project" >&2
+  echo "  Initialise one first:  (cd '$project' && openspec init . --tools none)" >&2
+  exit 2
+fi
+
+state_dir="$openspec_root/.herdr"
+log_file="$state_dir/openspec-flow.log"
+state_file="$state_dir/openspec-flow.json"
+
+# --------------------------------------------------------------- menu text
+
+tty_ok=0
+[ -t 0 ] && tty_ok=1
+
+banner() {
+  cat <<EOF
+
+  ╭──────────────────────────────────────────────────────────────────╮
+  │  HERDR OPENSPEC FLOW                                             │
+  │  orchestrator (planner)  ·  implementer (worker)  ·  live monitor │
+  ╰──────────────────────────────────────────────────────────────────╯
+  project : $openspec_root
+EOF
+}
+
+ask_mode() {
+  cat <<EOF
+
+  Autonomy mode
+    [1] Fully Autonomous    explore → propose → apply → verify → archive, hands-free
+    [2] Step-by-Step Manual confirm at every milestone
+    [3] Hybrid Approval     propose, wait for your approval, then run autonomously
+EOF
+  printf '  select [1-3] (default 3): ' >&2
+  local r; read -r r || r=""
+  case "${r:-3}" in
+    1) mode_num=1 ;; 2) mode_num=2 ;; 3) mode_num=3 ;;
+    *) echo "  invalid selection '${r}'" >&2; ask_mode; return ;;
+  esac
+}
+
+ask_preset() {
+  cat <<EOF
+
+  Agent combo                       (orchestrator ← left, implementer → right)
+    [1] agy    + opencode   (default)
+    [2] claude + opencode
+    [3] codex  + opencode
+    [4] claude + codex
+    [5] agy    + codex
+    [6] codex  + agy
+EOF
+  printf '  select [1-6] (default 1): ' >&2
+  local r; read -r r || r=""
+  case "${r:-1}" in
+    [1-6]) preset_num="$r" ;;
+    *) echo "  invalid selection '${r}'" >&2; ask_preset; return ;;
+  esac
+}
+
+if [ -z "$mode_num" ] || [ -z "$preset_num" ] || [ -z "$intent" ]; then
+  if [ "$tty_ok" != 1 ]; then
+    die "no TTY and missing configuration — pass --mode, --preset and --intent"
+  fi
+  banner
+  [ -n "$mode_num" ]   || ask_mode
+  [ -n "$preset_num" ] || ask_preset
+  if [ -z "$intent" ]; then
+    printf '\n  Change / feature intent\n  > ' >&2
+    read -r intent || intent=""
+  fi
+fi
+
+case "$mode_num" in
+  1) mode_name="autonomous" ;;
+  2) mode_name="manual" ;;
+  3) mode_name="hybrid" ;;
+  *) die "invalid --mode '$mode_num' (expected 1, 2 or 3)" ;;
+esac
+
+case "$preset_num" in
+  1) orch_kind="agy";    impl_kind="opencode" ;;
+  2) orch_kind="claude"; impl_kind="opencode" ;;
+  3) orch_kind="codex";  impl_kind="opencode" ;;
+  4) orch_kind="claude"; impl_kind="codex" ;;
+  5) orch_kind="agy";    impl_kind="codex" ;;
+  6) orch_kind="codex";  impl_kind="agy" ;;
+  *) die "invalid --preset '$preset_num' (expected 1-6)" ;;
+esac
+
+[ -n "$intent" ] || die "an intent is required (empty change request)"
+case "$max_loops" in
+  ''|*[!0-9]*) die "--max-loops must be a positive integer" ;;
+esac
+[ "$max_loops" -ge 1 ] || die "--max-loops must be >= 1"
+
+# ------------------------------------------------------------ pane selection
+
+pane_exists() {
+  [ -n "$1" ] && "$HERDR" pane get "$1" >/dev/null 2>&1
+}
+
+# A pane is usable for `agent start` only when the shell itself owns the
+# foreground (a bare prompt), which herdr reports as foreground pid == shell_pid.
+pane_is_free() {
+  local id="$1" info
+  info=$("$HERDR" pane process-info --pane "$id" 2>/dev/null) || return 1
+  printf '%s' "$info" | jq -e '
+    (.result.process_info // {}) as $p
+    | (($p.foreground_processes // []) | length) == 0
+      or (($p.foreground_processes // []) | all(.pid == $p.shell_pid))
+  ' >/dev/null 2>&1
+}
+
+caller="${caller_arg:-${OPENSPEC_FLOW_CALLER_PANE:-${HERDR_PANE_ID:-}}}"
+workspace="${OPENSPEC_FLOW_WORKSPACE:-${HERDR_WORKSPACE_ID:-}}"
+
+# In a popup pane HERDR_PANE_ID is unset, so resolve the focused tiled pane.
+if ! pane_exists "$caller"; then
+  caller=$("$HERDR" pane current --current 2>/dev/null | jq -r '.result.pane.pane_id // empty' 2>/dev/null || true)
+fi
+if ! pane_exists "$caller"; then
+  if [ -n "$workspace" ]; then
+    caller=$("$HERDR" pane list --workspace "$workspace" 2>/dev/null \
+      | jq -r '(.result.panes // []) | map(select(.focused == true)) | .[0].pane_id // empty' 2>/dev/null || true)
+  fi
+fi
+if ! pane_exists "$caller"; then
+  caller=$("$HERDR" pane list 2>/dev/null \
+    | jq -r '(.result.panes // []) | map(select(.focused == true)) | .[0].pane_id // empty' 2>/dev/null || true)
+fi
+pane_exists "$caller" || die "could not resolve a calling pane; pass --caller-pane <PANE_ID>"
+[ -n "$workspace" ] || workspace=$("$HERDR" pane get "$caller" 2>/dev/null | jq -r '.result.pane.workspace_id // empty')
+
+# Reusing the caller pane keeps the layout at the intended 3 panes, but only if
+# that pane is a bare shell. If the user's pane is busy (an editor or another
+# agent owns it), build the topology in a fresh tab of the same workspace
+# instead of destroying their work.
+base_pane="$caller"
+new_tab=0
+if ! pane_is_free "$caller"; then
+  new_tab=1
+fi
+
+# --------------------------------------------------------------- plan output
+
+plan() {
+  cat <<EOF
+
+  mode      : $mode_num ($mode_name)
+  preset    : $preset_num  →  $orch_kind (orchestrator)  |  $impl_kind (implementer)
+  intent    : $intent
+  workspace : ${workspace:-<focused>}
+  topology  : orchestrator | implementer  over  full-width monitor
+  base pane : $caller$([ "$new_tab" = 1 ] && echo "  (busy → new tab created)" || echo "  (free → becomes orchestrator)")
+  state     : $state_file
+  log       : $log_file
+  max loops : $max_loops
+EOF
+}
+
+if [ "$dry_run" = 1 ]; then
+  banner; plan
+  echo
+  echo "  dry run: no panes, agents or files were touched."
+  exit 0
+fi
+
+if [ "$assume_yes" != 1 ] && [ "$tty_ok" = 1 ]; then
+  banner; plan
+  printf '\n  Start this flow? [Y/n] ' >&2
+  read -r reply || reply=""
+  case "$reply" in
+    ''|y|Y|yes|YES) ;;
+    *) echo "  aborted." ; exit 0 ;;
+  esac
+fi
+
+# ------------------------------------------------------------------ topology
+
+hdr() { "$HERDR" "$@" 2>/dev/null; }
+
+# Export the session into both agent panes so `openspec-flow-ctl` resolves it
+# without the orchestrator ever hardcoding pane ids, names or paths.
+env_args=(
+  --env "OPENSPEC_FLOW_CWD=$openspec_root"
+  --env "OPENSPEC_FLOW_LOG=$log_file"
+  --env "OPENSPEC_FLOW_STATE=$state_file"
+  --env "OPENSPEC_FLOW_ORCH_AGENT=$ORCH_AGENT"
+  --env "OPENSPEC_FLOW_IMPL_AGENT=$IMPL_AGENT"
+  --env "OPENSPEC_FLOW_MODE=$mode_name"
+  --env "OPENSPEC_FLOW_MAX_LOOPS=$max_loops"
+  --env "OPENSPEC_FLOW_CTL=$CTL"
+)
+
+if [ "$new_tab" = 1 ]; then
+  created=$(hdr tab create --workspace "$workspace" --cwd "$openspec_root" --label "OpenSpec Flow" --no-focus) \
+    || die "tab create failed"
+  base_pane=$(printf '%s' "$created" | jq -r '.result.root_pane.pane_id // empty')
+  [ -n "$base_pane" ] || die "tab create returned no root pane"
+  tab_id=$(printf '%s' "$created" | jq -r '.result.tab.tab_id // empty')
+  [ -n "$tab_id" ] && workspace=$(printf '%s' "$created" | jq -r '.result.tab.workspace_id // empty')
+fi
+
+# Step 1: split the base pane down. `--ratio 0.7` keeps the base pane 70% tall
+# on top and creates the monitor below it, spanning the full tab width.
+monitor_pane=""
+if [ "$want_monitor" = 1 ]; then
+  s1=$(hdr pane split "$base_pane" --direction down --ratio 0.7 --cwd "$openspec_root" "${env_args[@]}" --no-focus) \
+    || die "pane split (down) failed"
+  monitor_pane=$(printf '%s' "$s1" | jq -r '.result.pane.pane_id // empty')
+  [ -n "$monitor_pane" ] || die "pane split (down) returned no pane id"
+fi
+
+# Step 2: split the top pane right — base pane stays left (orchestrator), the
+# new pane on the right is the implementer.
+s2=$(hdr pane split "$base_pane" --direction right --ratio 0.5 --cwd "$openspec_root" "${env_args[@]}" --no-focus) \
+  || die "pane split (right) failed"
+impl_pane=$(printf '%s' "$s2" | jq -r '.result.pane.pane_id // empty')
+[ -n "$impl_pane" ] || die "pane split (right) returned no pane id"
+
+orch_pane="$base_pane"
+
+hdr pane rename "$orch_pane" "Orchestrator" >/dev/null 2>&1 || true
+hdr pane rename "$impl_pane" "Implementer" >/dev/null 2>&1 || true
+[ -n "$monitor_pane" ] && { hdr pane rename "$monitor_pane" "Flow Monitor" >/dev/null 2>&1 || true; }
+
+# --------------------------------------------------------------------- state
+
+mkdir -p "$state_dir" || die "cannot create $state_dir"
+
+jq -n \
+  --arg session "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --arg cwd "$openspec_root" \
+  --arg mode "$mode_name" \
+  --argjson mode_num "$mode_num" \
+  --argjson preset "$preset_num" \
+  --arg intent "$intent" \
+  --arg orch_kind "$orch_kind" --arg orch_pane "$orch_pane" \
+  --arg impl_kind "$impl_kind" --arg impl_pane "$impl_pane" \
+  --arg monitor_pane "$monitor_pane" \
+  --arg log "$log_file" --arg state "$state_file" --arg ctl "$CTL" \
+  --argjson max_loops "$max_loops" \
+  '{
+     session: $session,
+     cwd: $cwd,
+     mode: $mode, mode_num: $mode_num, preset: $preset,
+     intent: $intent,
+     orchestrator: {agent: "orchestrator", kind: $orch_kind, pane: $orch_pane},
+     implementer:  {agent: "implementer",  kind: $impl_kind,  pane: $impl_pane},
+     monitor:      (if $monitor_pane == "" then null else {pane: $monitor_pane} end),
+     change: "",
+     loop: 0, max_loops: $max_loops,
+     log: $log, state: $state, ctl: $ctl,
+     status: "starting"
+   }' > "$state_file" || die "could not write session state"
+
+: > "$log_file"
+emit() { bash "$EMITTER" "$1" "$2" "$3" --log "$log_file" ${4:+--status "$4"} 2>/dev/null || true; }
+
+emit system "session" "mode=$mode_name preset=$preset_num orch=$orch_kind impl=$impl_kind" "starting"
+
+# ------------------------------------------------------------------- monitor
+
+if [ -n "$monitor_pane" ]; then
+  mon_cmd="$(printf '%q' "$(command -v python3)") $(printf '%q' "$MONITOR") --log $(printf '%q' "$log_file") --state $(printf '%q' "$state_file")"
+  if hdr pane run "$monitor_pane" "$mon_cmd"; then
+    :
+  else
+    # A monitor failure must not abort the flow.
+    emit system "monitor" "could not start the flow monitor in $monitor_pane" "error"
+  fi
+fi
+
+# -------------------------------------------------------------------- agents
+
+# `agent start` requires the pane to be at an interactive shell prompt and can
+# race a freshly created split, so retry briefly instead of failing the flow.
+start_agent() {
+  local name="$1" kind="$2" pane="$3" attempt=1 out=""
+  while [ "$attempt" -le 3 ]; do
+    out=$("$HERDR" agent start "$name" --kind "$kind" --pane "$pane" --timeout 60000 2>&1)
+    if [ $? -eq 0 ]; then
+      printf '%s' "$out"
+      return 0
+    fi
+    sleep 2
+    attempt=$((attempt + 1))
+  done
+  printf '%s' "$out"
+  return 1
+}
+
+start_one() {
+  local name="$1" kind="$2" pane="$3" role="$4" out
+  if out=$(start_agent "$name" "$kind" "$pane"); then
+    emit system "agent-up" "$role $name ($kind) ready in $pane" "starting"
+    return 0
+  fi
+  emit system "agent-failed" "$role $name ($kind) failed to start in $pane" "error"
+  echo "openspec-flow: $role agent '$name' ($kind) failed to start in $pane" >&2
+  echo "$out" | head -c 400 >&2; echo >&2
+  return 1
+}
+
+orch_ok=0; impl_ok=0
+if start_one "$ORCH_AGENT" "$orch_kind" "$orch_pane" "ORCHESTRATOR"; then orch_ok=1; fi
+if start_one "$IMPL_AGENT" "$impl_kind" "$impl_pane" "IMPLEMENTER";  then impl_ok=1; fi
+
+# ------------------------------------------------------------------- kickoff
+
+if [ "$orch_ok" = 1 ]; then
+  kickoff=$(cat <<EOF
+OpenSpec Flow kickoff — you are the ORCHESTRATOR (planner).
+
+Read and follow this skill exactly:
+  $SKILL_MD
+
+Session
+  project:     $openspec_root
+  mode:        $mode_num ($mode_name)
+  implementer: $IMPL_AGENT ($impl_kind) in pane $impl_pane
+  helper:      $CTL   (also exported as \$OPENSPEC_FLOW_CTL)
+  state:       $state_file
+  event log:   $log_file
+
+Intent
+  $intent
+
+Start with PHASE 1 (EXPLORE). Route every handoff, verification, approval gate
+and archive through the helper above so the circuit breaker (max $max_loops
+loops) and the flow monitor stay accurate. Do not run the loop by hand.
+EOF
+)
+  jq --argjson n 0 '.status = "running"' "$state_file" > "$state_file.tmp" 2>/dev/null \
+    && mv -f "$state_file.tmp" "$state_file" || true
+
+  # Submit without --wait: the orchestrator runs the whole flow, which must not
+  # block this launcher (the popup closes as soon as it exits).
+  if ! "$HERDR" agent prompt "$ORCH_AGENT" "$kickoff" >/dev/null 2>&1; then
+    emit system "kickoff-failed" "could not deliver the kickoff prompt to $ORCH_AGENT" "error"
+    echo "openspec-flow: WARNING — could not deliver the kickoff prompt." >&2
+    echo "  The agents are running; prompt the orchestrator pane manually." >&2
+  else
+    emit out "explore" "kickoff delivered — intent: \"$intent\"" "running"
+  fi
+fi
+
+echo
+echo "  OpenSpec Flow is running."
+echo "    orchestrator : $orch_pane ($orch_kind)"
+echo "    implementer  : $impl_pane ($impl_kind)"
+[ -n "$monitor_pane" ] && echo "    monitor      : $monitor_pane"
+echo "    state        : $state_file"
+echo
+[ "$impl_ok" != 1 ] && echo "  NOTE: the implementer agent did not start; handoffs will fail until it does." >&2
+[ "$orch_ok" != 1 ] && echo "  NOTE: the orchestrator agent did not start; start it manually and read $SKILL_MD" >&2
+exit 0

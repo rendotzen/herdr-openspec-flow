@@ -1,0 +1,490 @@
+#!/usr/bin/env bash
+# openspec-flow-ctl — session control for the OpenSpec orchestrator loop.
+#
+# The orchestrator agent drives one change through explore -> propose -> apply ->
+# verify -> archive. Everything that must be *reliable* rather than remembered
+# lives here:
+#
+#   handoff   hand work to the implementer agent and block until it settles
+#   verify    the §3 verification criteria as actual checks, not prose
+#   archive   archive a verified change
+#   gate      a human approval gate (modes 2 and 3)
+#   stall     circuit breaker: stop the loop and alert the human
+#   event     append a flow event for the ASCII monitor
+#
+# Session context comes from the environment the launcher injected into the
+# orchestrator pane, so the orchestrator never has to hardcode pane ids, agent
+# names, or paths. See `ctl doctor` for what is resolved.
+#
+# Exit codes: 0 ok, 1 check failed, 2 usage/environment error, 3 circuit break,
+#             4 blocked on the human, 5 transfer failure (needs inspection).
+set -uo pipefail
+
+SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+PLUGIN_ROOT=$(cd -- "$SELF_DIR/.." && pwd)
+EMITTER="$PLUGIN_ROOT/scripts/event-emitter.sh"
+HERDR="${HERDR_BIN_PATH:-herdr}"
+
+die()  { echo "openspec-flow-ctl: $*" >&2; exit 2; }
+warn() { echo "openspec-flow-ctl: $*" >&2; }
+
+need_jq() {
+  command -v jq >/dev/null 2>&1 || die "jq is required but was not found on PATH"
+}
+
+need_herdr() {
+  [ "${HERDR_ENV:-}" = 1 ] || die "not inside a Herdr session (HERDR_ENV != 1)"
+  command -v "$HERDR" >/dev/null 2>&1 || [ -x "$HERDR" ] || die "herdr not found (tried '$HERDR')"
+}
+
+# ---------------------------------------------------------------- resolution --
+
+# Herdr injects a FLAT context object (focused_pane_cwd, focused_pane_id,
+# workspace_cwd, ...). Prefer focused_pane_cwd: that is the directory the user
+# was looking at when the action fired, which is the project we want, and it
+# needs no extra CLI round-trip.
+resolve_project_dir() {
+  if [ -n "${OPENSPEC_FLOW_CWD:-}" ]; then printf '%s\n' "$OPENSPEC_FLOW_CWD"; return 0; fi
+
+  local pane="${HERDR_PANE_ID:-}" cwd=""
+
+  if [ -n "${HERDR_PLUGIN_CONTEXT_JSON:-}" ] && command -v jq >/dev/null 2>&1; then
+    cwd=$(printf '%s' "$HERDR_PLUGIN_CONTEXT_JSON" 2>/dev/null \
+      | jq -r '.focused_pane_cwd // .workspace_cwd // empty' 2>/dev/null || true)
+    if [ -z "$pane" ]; then
+      pane=$(printf '%s' "$HERDR_PLUGIN_CONTEXT_JSON" 2>/dev/null \
+        | jq -r '.focused_pane_id // empty' 2>/dev/null || true)
+    fi
+  fi
+
+  if [ -z "$cwd" ] && [ -n "$pane" ] && command -v jq >/dev/null 2>&1; then
+    cwd=$("$HERDR" pane get "$pane" 2>/dev/null | jq -r '.result.pane.cwd // empty' 2>/dev/null || true)
+  fi
+  if [ -z "$cwd" ] && command -v jq >/dev/null 2>&1; then
+    cwd=$("$HERDR" pane current --current 2>/dev/null | jq -r '.result.pane.cwd // empty' 2>/dev/null || true)
+  fi
+
+  # Plugin action commands run with the *plugin* directory as cwd, which is not
+  # the project, so never hand that back when a real project path is unknown.
+  if [ -z "$cwd" ] || [ "$cwd" = "$PLUGIN_ROOT" ]; then cwd="$PWD"; fi
+  printf '%s\n' "$cwd"
+}
+
+# Walk up from a directory looking for the OpenSpec root.
+find_openspec_root() {
+  local dir="$1"
+  while [ -n "$dir" ] && [ "$dir" != "/" ]; do
+    if [ -d "$dir/openspec" ]; then printf '%s\n' "$dir"; return 0; fi
+    dir=$(dirname -- "$dir")
+  done
+  return 1
+}
+
+# The launcher anchors the session at the OpenSpec root, so ctl must resolve the
+# same directory or the state/log paths would diverge when the user's pane sits
+# in a subdirectory of the project.
+project_dir() {
+  local d; d="${OPENSPEC_FLOW_CWD:-$(resolve_project_dir)}"
+  local r
+  if r=$(find_openspec_root "$d" 2>/dev/null) && [ -n "$r" ]; then d="$r"; fi
+  printf '%s\n' "$d"
+}
+
+state_path() {
+  if [ -n "${OPENSPEC_FLOW_STATE:-}" ]; then printf '%s\n' "$OPENSPEC_FLOW_STATE"
+  else printf '%s\n' "$(project_dir)/.herdr/openspec-flow.json"; fi
+}
+
+log_path() {
+  if [ -n "${OPENSPEC_FLOW_LOG:-}" ]; then printf '%s\n' "$OPENSPEC_FLOW_LOG"
+  else printf '%s\n' "$(project_dir)/.herdr/openspec-flow.log"; fi
+}
+
+state_get() {  # state_get <jq-filter>
+  local f; f=$(state_path)
+  [ -f "$f" ] || return 1
+  jq -r "$1" "$f" 2>/dev/null
+}
+
+state_set() {  # state_set <jq-args...> — mutate in place
+  local f; f=$(state_path)
+  [ -f "$f" ] || { warn "no session state at $f (run the launcher first)"; return 1; }
+  local tmp="$f.$$"
+  if jq "$@" "$f" > "$tmp" 2>/dev/null; then mv -f "$tmp" "$f"; else rm -f "$tmp"; return 1; fi
+}
+
+emit() {  # emit <direction> <label> <message> [extra args...]
+  local d="$1" l="$2" m="$3"; shift 3
+  LOG="$(log_path)" bash "$EMITTER" "$d" "$l" "$m" --log "$(log_path)" "$@" 2>/dev/null || true
+}
+
+impl_agent()   { printf '%s\n' "${OPENSPEC_FLOW_IMPL_AGENT:-$(state_get '.implementer.agent // empty')}"; }
+orch_agent()   { printf '%s\n' "${OPENSPEC_FLOW_ORCH_AGENT:-$(state_get '.orchestrator.agent // empty')}"; }
+max_loops()    { local m; m="${OPENSPEC_FLOW_MAX_LOOPS:-$(state_get '.max_loops // empty')}"; printf '%s\n' "${m:-5}"; }
+loop_count()   { local c; c="$(state_get '.loop // empty')"; printf '%s\n' "${c:-0}"; }
+session_mode() { printf '%s\n' "${OPENSPEC_FLOW_MODE:-$(state_get '.mode // empty')}"; }
+
+# ------------------------------------------------------------------ commands --
+
+cmd_status() {
+  need_jq
+  local p s l; p=$(project_dir); s=$(state_path); l=$(log_path)
+  echo "OpenSpec Flow — session status"
+  echo "  project : $p"
+  echo "  state   : $s"
+  echo "  log     : $l"
+  if [ ! -f "$s" ]; then
+    echo "  session : none (launch with: herdr plugin action invoke openspec-flow.start)"
+    return 0
+  fi
+  jq -r '
+    "  session : \(.session // "?")",
+    "  mode    : \(.mode // "?") | preset \(.preset // "?")",
+    "  orch    : \(.orchestrator.agent // "?") (\(.orchestrator.kind // "?")) pane \(.orchestrator.pane // "?")",
+    "  impl    : \(.implementer.agent // "?") (\(.implementer.kind // "?")) pane \(.implementer.pane // "?")",
+    "  monitor : pane \(.monitor.pane // "?"))",
+    "  change  : \(.change // "(not proposed yet)")",
+    "  loop    : \(.loop // 0)/\(.max_loops // 5)",
+    "  status  : \(.status // "?")"' "$s" 2>/dev/null \
+    | sed 's/\(monitor : pane [^)]*\))/\1/'
+
+  echo
+  echo "  OpenSpec changes:"
+  ( cd "$p" && openspec list --json 2>/dev/null | jq -r '
+      if (.changes | length) == 0 then "    (none)"
+      else (.changes[] | "    \(.name): \(.completedTasks)/\(.totalTasks) tasks [\(.status)]") end' ) 2>/dev/null \
+    || echo "    (openspec not available or no OpenSpec root)"
+  return 0
+}
+
+cmd_doctor() {
+  need_jq
+  local p ok=0
+  p=$(project_dir)
+  echo "OpenSpec Flow — doctor"
+  printf '  %-22s %s\n' "HERDR_ENV" "${HERDR_ENV:-unset}"
+  printf '  %-22s %s\n' "HERDR_PANE_ID" "${HERDR_PANE_ID:-unset}"
+  printf '  %-22s %s\n' "herdr binary" "$(command -v "$HERDR" 2>/dev/null || echo "NOT FOUND")"
+  printf '  %-22s %s\n' "jq" "$(command -v jq 2>/dev/null || echo "NOT FOUND")"
+  printf '  %-22s %s\n' "python3" "$(command -v python3 2>/dev/null || echo "NOT FOUND")"
+  printf '  %-22s %s\n' "openspec" "$(command -v openspec 2>/dev/null || echo "NOT FOUND")"
+  printf '  %-22s %s\n' "openspec version" "$(openspec --version 2>/dev/null || echo "?")"
+  printf '  %-22s %s\n' "project dir" "$p"
+  if find_openspec_root "$p" >/dev/null 2>&1; then
+    printf '  %-22s %s\n' "OpenSpec root" "$(find_openspec_root "$p")"
+  else
+    printf '  %-22s %s\n' "OpenSpec root" "NOT FOUND — run: openspec init ."
+    ok=1
+  fi
+  printf '  %-22s %s\n' "state file" "$(state_path)"
+  printf '  %-22s %s\n' "log file" "$(log_path)"
+  local i; i=$(impl_agent)
+  if [ -n "$i" ]; then
+    local st; st=$("$HERDR" agent get "$i" 2>/dev/null | jq -r '.result.agent.agent_status? // "gone"' 2>/dev/null)
+    [ -n "$st" ] || st="not running"
+    printf '  %-22s %s\n' "implementer" "$i ($st)"
+  else
+    printf '  %-22s %s\n' "implementer" "(not set)"
+  fi
+  echo
+  [ "$ok" = 0 ] && echo "  ready." || echo "  action needed (see above)."
+  return "$ok"
+}
+
+cmd_event() {  # event <direction> <label> <message>
+  [ $# -ge 3 ] || die "usage: openspec-flow-ctl event <direction> <label> <message>"
+  emit "$1" "$2" "$3"
+}
+
+cmd_set_change() {  # set-change <change-id>
+  [ $# -ge 1 ] || die "usage: openspec-flow-ctl set-change <change-id>"
+  [ -f "$(state_path)" ] || warn "no session state; recording change id anyway is not possible"
+  state_set --arg c "$1" '.change = $c' || true
+  emit out "proposal" "change registered: $1" --agent "$(orch_agent)"
+}
+
+cmd_loop() {
+  echo "loop $(loop_count)/$(max_loops)"
+}
+
+# Hand work to the implementer and block until it settles.
+# Usage: openspec-flow-ctl handoff <message> [--until idle] [--timeout MS] [--force]
+cmd_handoff() {
+  need_herdr; need_jq
+  local msg="" until_args=() timeout=""
+  local force=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --until)   until_args+=(--until "$2"); shift 2 ;;
+      --timeout) timeout="$2"; shift 2 ;;
+      --force)   force=1; shift ;;
+      -*)        die "handoff: unknown option $1" ;;
+      *)         if [ -z "$msg" ]; then msg="$1"; else msg="$msg $1"; fi; shift ;;
+    esac
+  done
+  [ -n "$msg" ] || die "usage: openspec-flow-ctl handoff <message> [--timeout MS] [--force]"
+
+  local impl; impl=$(impl_agent)
+  [ -n "$impl" ] || die "no implementer agent configured (set OPENSPEC_FLOW_IMPL_AGENT or launch a session)"
+
+  # Circuit breaker: refuse to start another cycle past the cap.
+  local n max; n=$(loop_count); max=$(max_loops)
+  if [ "$force" != 1 ] && [ "$n" -ge "$max" ]; then
+    emit system "circuit-breaker" "loop cap reached ($n/$max) — pausing for human input" --status stalled
+    state_set '.status = "stalled"' >/dev/null 2>&1 || true
+    cat <<EOF
+STALLED: loop cap reached ($n/$max) without converging.
+Do not start another cycle. Report the failure state to the human in the
+orchestrator pane, then run: openspec-flow-ctl stall "<what is failing>"
+EOF
+    return 3
+  fi
+
+  n=$((n + 1))
+  emit out "loop #$n" "$impl" --agent "$(orch_agent)" --data "$(jq -cn --arg m "$msg" '{handoff:$m}')" \
+    || emit out "loop #$n" "$impl"
+
+  local out rc err
+  local cmd=("$HERDR" agent prompt "$impl" "$msg" --wait)
+  [ ${#until_args[@]} -gt 0 ] && cmd+=("${until_args[@]}")
+  [ -n "$timeout" ] && cmd+=(--timeout "$timeout")
+
+  err=$(mktemp); out=$("${cmd[@]}" 2>"$err"); rc=$?
+
+  if [ $rc -ne 0 ]; then
+    local ecode
+    ecode=$(jq -r '.error.code // empty' "$err" 2>/dev/null || true)
+    [ -n "$ecode" ] || ecode=$(grep -o '"code"[[:space:]]*:[[:space:]]*"[a-z_]*"' "$err" 2>/dev/null | head -1 | sed 's/.*"\([a-z_]*\)"/\1/')
+    case "$ecode" in
+      agent_blocked)
+        emit in "blocked" "needs human input" --status blocked
+        state_set '.status = "blocked"' >/dev/null 2>&1 || true
+        echo "BLOCKED: $impl is waiting for approval. Inspect it, then answer deliberately:" >&2
+        echo "  $HERDR agent read $impl --source recent-unwrapped --lines 80" >&2
+        echo "  $HERDR agent send-keys $impl <key>" >&2
+        rm -f "$err"; return 4 ;;
+      agent_prompt_stalled)
+        emit system "stalled" "prompt to $impl produced no observed activity — inspect before retrying" --status stalled
+        state_set '.status = "stalled"' >/dev/null 2>&1 || true
+        echo "STALLED: the prompt may or may not have been delivered to $impl." >&2
+        echo "Inspect before retrying: $HERDR agent read $impl --source recent-unwrapped --lines 80" >&2
+        rm -f "$err"; return 5 ;;
+      *)
+        emit system "transfer-failed" "prompting $impl failed (${ecode:-exit $rc})" --status error
+        echo "TRANSFER FAILED: ${ecode:-exit $rc}" >&2
+        [ -s "$err" ] && cat "$err" >&2
+        rm -f "$err"; return 5 ;;
+    esac
+  fi
+  rm -f "$err"
+
+  local st; st=$(jq -r '.result.agent.agent_status // "?"' <<<"$out" 2>/dev/null)
+  if [ "$st" = "blocked" ]; then
+    emit in "blocked" "needs human input" --status blocked
+    state_set '.status = "blocked"' >/dev/null 2>&1 || true
+    echo "BLOCKED: $impl settled at an approval dialog. Inspect and answer:" >&2
+    echo "  $HERDR agent read $impl --source recent-unwrapped --lines 80" >&2
+    return 4
+  fi
+
+  # Only a settled cycle burns a loop: a transfer failure must not consume the
+  # circuit breaker's budget, or a flaky prompt would exhaust the cap on its own.
+  state_set --argjson n "$n" '.loop = $n' >/dev/null 2>&1 || true
+  emit in "completed" "verifying…" --agent "$impl"
+  state_set '.status = "verifying"' >/dev/null 2>&1 || true
+  echo "implementer settled: $st"
+  return 0
+}
+
+# The §3 verification criteria as executable checks.
+# Usage: openspec-flow-ctl verify [<change-id>]
+cmd_verify() {
+  need_jq
+  local change="${1:-$(state_get '.change // empty')}"
+  [ -n "$change" ] || die "no change id given and none recorded (usage: verify <change-id>)"
+  local p; p=$(project_dir)
+  cd "$p" || die "cannot cd to $p"
+
+  local fail=0
+  emit out "verify" "running verification for $change" --agent "$(orch_agent)"
+  echo "== verification: $change =="
+
+  # 1. OpenSpec validation of the change.
+  echo "-- openspec validate"
+  local vjson
+  vjson=$(openspec validate "$change" --json 2>/dev/null) || true
+  if [ -z "$vjson" ]; then
+    echo "   ERROR: openspec validate produced no output"
+    fail=1
+  else
+    local bad
+    bad=$(jq -r '[.items[]? | select(.valid == false)] | length' <<<"$vjson" 2>/dev/null || echo 0)
+    if [ "${bad:-0}" = "0" ]; then
+      echo "   ok: valid"
+    else
+      echo "   FAIL: $bad invalid item(s)"
+      jq -r '.items[]? | select(.valid == false) | .issues[]? | "     - [\(.level)] \(.path): \(.message)"' <<<"$vjson" 2>/dev/null
+      fail=1
+    fi
+  fi
+
+  # 2. Every task in tasks.md checked off.
+  echo "-- tasks complete"
+  local tjson total done_
+  tjson=$(openspec list --json 2>/dev/null) || true
+  total=$(jq -r --arg c "$change" '.changes[]? | select(.name == $c) | .totalTasks' <<<"$tjson" 2>/dev/null || echo "")
+  done_=$(jq -r --arg c "$change" '.changes[]? | select(.name == $c) | .completedTasks' <<<"$tjson" 2>/dev/null || echo "")
+  if [ -z "$total" ] || [ "$total" = "null" ]; then
+    echo "   ERROR: change '$change' not found (or no tasks.md)"
+    fail=1
+  elif [ "$total" -eq 0 ]; then
+    echo "   ERROR: tasks.md has no trackable '- [ ]' checkboxes"
+    fail=1
+  elif [ "$done_" -lt "$total" ]; then
+    echo "   FAIL: $done_/$total tasks complete"
+    jq -r --arg c "$change" '.changes[]? | select(.name == $c) | "     status: \(.status)"' <<<"$tjson" 2>/dev/null
+    fail=1
+  else
+    echo "   ok: $done_/$total tasks complete"
+  fi
+
+  # 3. Project test suite + linters (only if configured — never invented).
+  echo "-- project checks"
+  local ran=0
+  for var in OPENSPEC_FLOW_TEST_CMD OPENSPEC_FLOW_LINT_CMD; do
+    local cmd="${!var:-}"
+    if [ -n "$cmd" ]; then
+      ran=1
+      echo "   \$ $cmd"
+      if bash -lc "$cmd" 2>&1 | sed 's/^/     /'; then
+        echo "   ok: $var passed"
+      else
+        echo "   FAIL: $var failed"
+        fail=1
+      fi
+    fi
+  done
+  [ "$ran" = 0 ] && echo "   skipped: set OPENSPEC_FLOW_TEST_CMD / OPENSPEC_FLOW_LINT_CMD to run tests and linters"
+
+  # 4. Evidence for the diff-vs-spec review (criterion 2 is a judgement call).
+  echo "-- diff evidence"
+  if command -v git >/dev/null 2>&1 && git -C "$p" rev-parse --git-dir >/dev/null 2>&1; then
+    git -C "$p" diff --stat 2>/dev/null | sed 's/^/     /' | tail -n 25
+    echo "     (review the diff against openspec/changes/$change/specs/ and design.md)"
+  else
+    echo "     (not a git repository)"
+  fi
+
+  if [ "$fail" = 0 ]; then
+    emit out "verified" "$change passed all checks" --agent "$(orch_agent)" --status verified
+    state_set '.status = "verified"' >/dev/null 2>&1 || true
+    echo "== VERIFIED =="
+    return 0
+  fi
+  emit out "verify-failed" "$change failed verification" --agent "$(orch_agent)" --status failed
+  state_set '.status = "failed"' >/dev/null 2>&1 || true
+  echo "== VERIFICATION FAILED =="
+  return 1
+}
+
+cmd_gate() {  # gate [<label>]
+  local label="${1:-proposal}"
+  emit gate "$label" "waiting for human approval" --status awaiting-approval
+  state_set '.status = "awaiting-approval"' >/dev/null 2>&1 || true
+  local reply=""
+  # Probe the controlling terminal in a redirection-guarded group: `exec` runs
+  # in this shell (so fd 3 persists) while the group's stderr absorbs bash's
+  # "No such device" message when there is no tty.
+  if { exec 3</dev/tty; } 2>/dev/null; then
+    printf 'Approval gate (%s): approve and continue? [y/N] ' "$label" >&2
+    read -r reply <&3 || reply=""
+    exec 3<&-
+  elif [ -t 0 ]; then
+    printf 'Approval gate (%s): approve and continue? [y/N] ' "$label" >&2
+    read -r reply || reply=""
+  else
+    echo "gate: no terminal available to request approval — answer where the flow was started" >&2
+    return 4
+  fi
+  case "$reply" in
+    y|Y|yes|YES)
+      emit gate "$label" "approved by human" --status running
+      state_set '.status = "running"' >/dev/null 2>&1 || true
+      echo "approved"; return 0 ;;
+    *)
+      emit gate "$label" "not approved — flow paused" --status paused
+      state_set '.status = "paused"' >/dev/null 2>&1 || true
+      echo "not approved"; return 4 ;;
+  esac
+}
+
+cmd_archive() {  # archive [<change-id>]
+  need_jq
+  local change="${1:-$(state_get '.change // empty')}"
+  [ -n "$change" ] || die "no change id given and none recorded"
+  local p; p=$(project_dir)
+  cd "$p" || die "cannot cd to $p"
+  emit out "archive" "openspec archive $change" --agent "$(orch_agent)"
+  local out rc
+  out=$(openspec archive "$change" -y --json 2>&1); rc=$?
+  if [ $rc -ne 0 ]; then
+    emit system "archive-failed" "openspec archive failed for $change" --status error
+    echo "$out" | sed 's/^/   /' >&2
+    return 1
+  fi
+  emit out "archived" "$change archived" --status archived
+  state_set '.status = "archived"' >/dev/null 2>&1 || true
+  echo "$out" | jq -r '"archived: \(.changeName // .name // "?")"' 2>/dev/null || echo "archived"
+  return 0
+}
+
+cmd_stall() {  # stall <message>
+  local msg="${1:-flow stalled}"
+  emit system "circuit-breaker" "$msg" --status stalled
+  state_set '.status = "stalled"' >/dev/null 2>&1 || true
+  cat <<EOF
+
+=========================================================
+ FLOW STALLED — human input required in the orchestrator pane
+ $msg
+ Session state: $(state_path)
+ Re-inspect:    openspec-flow-ctl status
+=========================================================
+EOF
+  return 3
+}
+
+usage() {
+  cat <<'EOF'
+openspec-flow-ctl — control the OpenSpec orchestrator loop
+
+  status                      session + OpenSpec change status
+  doctor                      diagnose environment, root, agents
+  set-change <change-id>      record the active change in session state
+  handoff <msg> [--timeout MS] [--force]
+                              prompt the implementer and wait for it to settle
+  verify [<change-id>]        run the §3 verification criteria
+  archive [<change-id>]       archive a verified change
+  gate [<label>]              human approval gate (modes 2 and 3)
+  loop                        print the loop counter
+  event <dir> <label> <msg>   append a flow event (dir: out|in|gate|system)
+  stall <message>             circuit breaker: stop and alert the human
+EOF
+}
+
+cmd="${1:-}"
+[ $# -gt 0 ] && shift || true
+case "$cmd" in
+  status)     cmd_status "$@" ;;
+  doctor)     cmd_doctor "$@" ;;
+  set-change) cmd_set_change "$@" ;;
+  handoff)    cmd_handoff "$@" ;;
+  verify)     cmd_verify "$@" ;;
+  archive)    cmd_archive "$@" ;;
+  gate)       cmd_gate "$@" ;;
+  loop)       cmd_loop "$@" ;;
+  event)      cmd_event "$@" ;;
+  stall)      cmd_stall "$@" ;;
+  ""|-h|--help|help) usage; [ -z "$cmd" ] && exit 2 || exit 0 ;;
+  *)          echo "openspec-flow-ctl: unknown command '$cmd'" >&2; usage >&2; exit 2 ;;
+esac

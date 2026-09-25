@@ -1,0 +1,40 @@
+id = "openspec-flow"
+name = "OpenSpec Flow"
+version = "0.1.0"
+min_herdr_version = "0.7.1"
+description = "Orchestrator/implementer OpenSpec flow: a planner agent drives explore -> propose -> apply -> verify -> archive against a worker agent in a sibling pane, with a live ASCII flow monitor in a full-width bottom pane."
+platforms = ["linux", "macos"]
+
+# `openspec-flow.start` resolves the calling pane's project directory, then opens
+# the interactive launcher as a Herdr popup pane.
+#
+# The launcher MUST run in a pane rather than as this action's own command:
+# plugin action commands are headless (their stdout goes to the plugin log), so
+# the §2 interactive menu and the TUI confirmations have no terminal there.
+# `plugin pane open --placement popup` hands the launcher a real TTY while
+# leaving the tiled layout untouched until the menu commits to a topology.
+[[actions]]
+id = "start"
+title = "OpenSpec Flow: start orchestrator/implementer flow"
+contexts = ["workspace"]
+command = ["bash", "bin/openspec-flow-start"]
+
+[[actions]]
+id = "status"
+title = "OpenSpec Flow: show session status"
+contexts = ["workspace"]
+command = ["bash", "bin/openspec-flow-ctl", "status"]
+
+[[actions]]
+id = "doctor"
+title = "OpenSpec Flow: diagnose this project"
+contexts = ["workspace"]
+command = ["bash", "bin/openspec-flow-ctl", "doctor"]
+
+[[panes]]
+id = "launcher"
+title = "OpenSpec Flow"
+placement = "popup"
+width = "80%"
+height = 30
+command = ["bash", "bin/openspec-flow-launcher"]

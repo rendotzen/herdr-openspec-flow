@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# openspec-flow-start — plugin action entrypoint for `openspec-flow.start`.
+#
+# An action command is headless: it inherits the plugin environment but has no
+# terminal, so the §2 interactive launcher cannot run here. This script only
+# resolves the project directory and hands off to the launcher, which Herdr
+# opens as a popup pane with a real TTY.
+set -uo pipefail
+
+SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+PLUGIN_ROOT=$(cd -- "$SELF_DIR/.." && pwd)
+HERDR="${HERDR_BIN_PATH:-herdr}"
+
+die() { echo "openspec-flow-start: $*" >&2; exit 2; }
+
+need_herdr() {
+  [ "${HERDR_ENV:-}" = 1 ] || die "not inside a Herdr session (HERDR_ENV != 1) — invoke via herdr plugin action invoke openspec-flow.start"
+  command -v "$HERDR" >/dev/null 2>&1 || [ -x "$HERDR" ] || die "herdr not found (tried '$HERDR')"
+}
+
+# OpenSpec lives in the project, but action commands run with the *plugin*
+# directory as cwd, so resolve the calling pane's directory instead. Herdr's
+# injected context object is flat, and focused_pane_cwd is exactly the project
+# the user was looking at, with no extra CLI round-trip.
+resolve_project_dir() {
+  local pane="${HERDR_PANE_ID:-}" cwd=""
+
+  if [ -n "${HERDR_PLUGIN_CONTEXT_JSON:-}" ] && command -v jq >/dev/null 2>&1; then
+    cwd=$(printf '%s' "$HERDR_PLUGIN_CONTEXT_JSON" 2>/dev/null \
+      | jq -r '.focused_pane_cwd // .workspace_cwd // empty' 2>/dev/null || true)
+    if [ -z "$pane" ]; then
+      pane=$(printf '%s' "$HERDR_PLUGIN_CONTEXT_JSON" 2>/dev/null \
+        | jq -r '.focused_pane_id // empty' 2>/dev/null || true)
+    fi
+  fi
+
+  if [ -z "$cwd" ] && [ -n "$pane" ] && command -v jq >/dev/null 2>&1; then
+    cwd=$("$HERDR" pane get "$pane" 2>/dev/null | jq -r '.result.pane.cwd // empty' 2>/dev/null || true)
+  fi
+  if [ -z "$cwd" ] && command -v jq >/dev/null 2>&1; then
+    cwd=$("$HERDR" pane current --current 2>/dev/null | jq -r '.result.pane.cwd // empty' 2>/dev/null || true)
+  fi
+
+  # Never hand the plugin root to the launcher: it is not the user's project.
+  if [ -z "$cwd" ] || [ "$cwd" = "$PLUGIN_ROOT" ]; then cwd="$PWD"; fi
+  printf '%s\n' "$cwd"
+}
+
+usage() {
+  cat <<'EOF'
+openspec-flow-start — open the OpenSpec Flow launcher
+
+  Normally invoked through Herdr:
+    herdr plugin action invoke openspec-flow.start
+
+  Options:
+    --dry-run   print the resolved project directory and the popup command
+                that would be run, without opening anything
+EOF
+}
+
+dry_run=0
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  --dry-run) dry_run=1 ;;
+  "") ;;
+  *) echo "openspec-flow-start: unknown option $1" >&2; usage >&2; exit 2 ;;
+esac
+
+need_herdr
+
+project=$(resolve_project_dir)
+[ -d "$project" ] || die "resolved project directory does not exist: $project"
+
+# The popup is a singleton session resource and does not receive HERDR_PANE_ID,
+# so pass the caller's identity through the environment for the launcher.
+open_args=(
+  plugin pane open
+  --plugin openspec-flow
+  --entrypoint launcher
+  --placement popup
+  --cwd "$project"
+  --env "OPENSPEC_FLOW_CWD=$project"
+  --env "OPENSPEC_FLOW_CALLER_PANE=${HERDR_PANE_ID:-}"
+  --env "OPENSPEC_FLOW_WORKSPACE=${HERDR_WORKSPACE_ID:-}"
+)
+
+if [ -n "${HERDR_WORKSPACE_ID:-}" ]; then
+  open_args+=(--workspace "$HERDR_WORKSPACE_ID")
+fi
+
+if [ "$dry_run" = 1 ]; then
+  echo "project dir : $project"
+  echo "context cwd : $(printf '%s' "${HERDR_PLUGIN_CONTEXT_JSON:-}" | jq -r '.focused_pane_cwd // "(none)"' 2>/dev/null || echo '(no jq)') "
+  echo "caller pane : ${HERDR_PANE_ID:-<none>}"
+  echo "workspace   : ${HERDR_WORKSPACE_ID:-<none>}"
+  echo "would run   : $HERDR ${open_args[*]}"
+  exit 0
+fi
+
+out=$("$HERDR" "${open_args[@]}" 2>&1); rc=$?
+if [ $rc -ne 0 ]; then
+  echo "openspec-flow-start: could not open the launcher pane" >&2
+  echo "$out" >&2
+  exit 1
+fi
+
+echo "openspec-flow: launcher opened in $project"
+[ -n "$out" ] && echo "$out" | grep -q '"ok"' && true
+exit 0
