@@ -1,0 +1,17 @@
+# Logs & state
+*.log
+.herdr/
+.local/
+
+# OS & Editor
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
