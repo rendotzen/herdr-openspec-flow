@@ -37,6 +37,9 @@ herdr plugin link ~/CodingMain/herdr-openspec-flow
 
 # install the orchestrator skill where agents look for skills
 scripts/link-skill.sh install     # or: status | uninstall
+
+# add first-class Kimchi support to the OpenSpec CLI (see below)
+scripts/patch-openspec-kimchi.sh apply
 ```
 
 Then, from the project pane you want the flow in:
@@ -62,10 +65,75 @@ description = "openspec flow"
 2. **Agent combo** — six presets over `agy`, `claude`, `codex`, `opencode`.
 3. **Intent** — the change request in plain language.
 
-The launcher then resolves your project, verifies it has an OpenSpec root, and
+The launcher then resolves your project, checks it has an OpenSpec root, and
 builds the layout. If the pane you launched from is already running something
 (an editor, another agent), the flow is built in a **new tab of the same
 workspace** instead of overwriting your work.
+
+| Flag | Effect |
+| --- | --- |
+| `--mode <1\|2\|3>` `--preset <1-6>` `--intent <text>` | skip the menu |
+| `--init` / `--no-init` | create an OpenSpec root without asking / never create one |
+| `--cwd <path>` `--caller-pane <id>` | override what gets resolved |
+| `--max-loops <n>` | circuit-breaker cap (default 5) |
+| `--no-monitor` | skip the monitor pane |
+| `--yes` | skip the confirmation prompt |
+| `--dry-run` | print the plan, touch nothing |
+
+## OpenSpec project setup
+
+If the launcher finds no `openspec/` root it offers to create one:
+
+```
+No OpenSpec root in /path/to/project.
+Initialise it now with tools: antigravity,opencode,kimchi ? [Y/n]
+```
+
+The tool list comes from your preset (`agy` → `antigravity`; `claude`, `codex`
+and `opencode` use their own id) plus `kimchi`. Nothing is written without
+confirmation unless you pass `--init`. Override the whole list with
+`OPENSPEC_FLOW_INIT_TOOLS`.
+
+### Kimchi support
+
+OpenSpec 1.6 ships **no Kimchi adapter**: `openspec init --tools kimchi` fails
+with `Invalid tool(s)`, and the nearest alias (`kimi`) writes to `.kimi/`, which
+Kimchi does not read. Kimchi reads project skills from `.kimchi/skills/`.
+
+`scripts/patch-openspec-kimchi.sh` adds a first-class `Kimchi` tool to the
+installed CLI. OpenSpec's entire registry is one exported array — `AI_TOOLS` in
+`dist/core/config.js` — from which `--tools` validation
+(`getToolsWithSkillsDir()`), the interactive picker, and the skills output path
+(`path.join(project, tool.skillsDir, 'skills')`) all derive. So one entry is a
+complete adapter:
+
+```js
+{ name: 'Kimchi', value: 'kimchi', available: true, successLabel: 'Kimchi', skillsDir: '.kimchi' },
+```
+
+```bash
+scripts/patch-openspec-kimchi.sh status   # is it patched?
+scripts/patch-openspec-kimchi.sh apply    # patch (idempotent)
+scripts/patch-openspec-kimchi.sh revert   # restore the backup
+```
+
+`openspec init . --tools kimchi` then works and `kimchi` appears in the
+interactive picker, producing exactly the layout your `cryptarmoury` project
+already uses:
+
+```
+openspec/{config.yaml, changes/, changes/archive/, specs/}
+.kimchi/skills/openspec-{explore,propose,apply-change,archive-change,update-change,sync-specs}/SKILL.md
+```
+
+Kimchi registers no slash-command adapter, so the CLI reports
+`Commands skipped for: kimchi (no adapter)` — expected, since Kimchi consumes
+skills rather than OpenSpec's command files.
+
+The script edits a **globally installed npm package**, so a later
+`npm i -g @fission-ai/openspec` overwrites it — re-run `apply` after an upgrade.
+The launcher tolerates an unpatched CLI: it drops `kimchi` from the tool list,
+warns, and continues, so the flow never depends on the patch being present.
 
 ## The loop
 
@@ -106,6 +174,7 @@ Unset commands are reported as *skipped*, never silently passed.
 | `bin/flow-monitor.py` | ASCII flow visualizer (stdlib only) |
 | `scripts/event-emitter.sh` | appends structured flow events (JSON Lines) |
 | `scripts/link-skill.sh` | installs the skill into agent configs |
+| `scripts/patch-openspec-kimchi.sh` | adds native `kimchi` support to the OpenSpec CLI |
 | `skills/openspec-orchestrator/SKILL.md` | the orchestrator's instructions |
 
 Session state and events live in `<project>/.herdr/` (gitignored):

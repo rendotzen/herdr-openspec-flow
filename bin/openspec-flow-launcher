@@ -36,6 +36,7 @@ die() { echo "openspec-flow: $*" >&2; exit 2; }
 
 mode_num=""; preset_num=""; intent=""; max_loops="$MAX_LOOPS_DEFAULT"
 dry_run=0; assume_yes=0; want_monitor=1; project_arg=""; caller_arg=""
+init_mode="ask"          # ask | yes | no
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -48,7 +49,30 @@ while [ $# -gt 0 ]; do
     --dry-run)     dry_run=1; shift ;;
     --yes|-y)      assume_yes=1; shift ;;
     --no-monitor)  want_monitor=0; shift ;;
-    -h|--help)     sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --init)        init_mode="yes"; shift ;;
+    --no-init)     init_mode="no";  shift ;;
+    -h|--help)
+      # Print the leading comment block only, stopping at the first code line.
+      awk 'NR > 1 { if (/^#/) { sub(/^# ?/, ""); print; next } else exit }' "$0"
+      cat <<'EOF'
+
+Options:
+  --mode <1|2|3>      autonomy mode (skips the menu)
+  --preset <1-6>      agent combo (skips the menu)
+  --intent <text>     change intent (skips the menu)
+  --cwd <path>        project directory (default: $OPENSPEC_FLOW_CWD, else $PWD)
+  --caller-pane <id>  pane to build the layout from
+  --max-loops <n>     circuit-breaker cap (default 5)
+  --init              if the project has no OpenSpec root, create one
+  --no-init           never create one; fail with instructions instead
+  --no-monitor        skip the flow monitor pane
+  --yes               skip the confirmation prompt
+  --dry-run           print the plan and exit without touching anything
+
+Environment:
+  OPENSPEC_FLOW_INIT_TOOLS   override the --tools list used by auto-init
+EOF
+      exit 0 ;;
     *)             die "unknown option: $1 (try --help)" ;;
   esac
 done
@@ -66,21 +90,9 @@ need jq
 project="${project_arg:-${OPENSPEC_FLOW_CWD:-$PWD}}"
 project=$(cd -- "$project" 2>/dev/null && pwd) || die "cannot use project directory '$project'"
 
+# The OpenSpec root is resolved — and, when absent, created — *after* the menu,
+# so auto-init can target the tools the chosen preset actually uses.
 openspec_root=""
-d="$project"
-while [ -n "$d" ] && [ "$d" != "/" ]; do
-  if [ -d "$d/openspec" ]; then openspec_root="$d"; break; fi
-  d=$(dirname -- "$d")
-done
-if [ -z "$openspec_root" ]; then
-  echo "openspec-flow: no OpenSpec root found from $project" >&2
-  echo "  Initialise one first:  (cd '$project' && openspec init . --tools none)" >&2
-  exit 2
-fi
-
-state_dir="$openspec_root/.herdr"
-log_file="$state_dir/openspec-flow.log"
-state_file="$state_dir/openspec-flow.json"
 
 # --------------------------------------------------------------- menu text
 
@@ -94,7 +106,7 @@ banner() {
   │  HERDR OPENSPEC FLOW                                             │
   │  orchestrator (planner)  ·  implementer (worker)  ·  live monitor │
   ╰──────────────────────────────────────────────────────────────────╯
-  project : $openspec_root
+  project : $project
 EOF
 }
 
@@ -169,6 +181,87 @@ case "$max_loops" in
 esac
 [ "$max_loops" -ge 1 ] || die "--max-loops must be >= 1"
 
+# ------------------------------------------------ OpenSpec root and auto-init
+
+find_openspec_root() {
+  local dir="$1"
+  while [ -n "$dir" ] && [ "$dir" != "/" ]; do
+    if [ -d "$dir/openspec" ]; then printf '%s\n' "$dir"; return 0; fi
+    dir=$(dirname -- "$dir")
+  done
+  return 1
+}
+
+# Map the preset's agent kinds onto OpenSpec tool ids. Agy speaks Antigravity's
+# layout; the others share their own id. Kimchi is always included so the
+# harness running the flow gets the skills in .kimchi/skills/.
+init_tools() {
+  local tools=() k joined
+  for k in "$orch_kind" "$impl_kind"; do
+    case "$k" in
+      agy|antigravity) tools+=(antigravity) ;;
+      claude|codex|opencode) tools+=("$k") ;;
+      *) echo "  note: no OpenSpec tool mapping for agent kind '$k'" >&2 ;;
+    esac
+  done
+  tools+=(kimchi)
+  joined=$(printf '%s\n' "${tools[@]}" | awk '!seen[$0]++' | paste -sd, -)
+  printf '%s\n' "$joined"
+}
+
+if ! openspec_root=$(find_openspec_root "$project"); then
+  tools=$(init_tools)
+  [ -n "${OPENSPEC_FLOW_INIT_TOOLS:-}" ] && tools="$OPENSPEC_FLOW_INIT_TOOLS"
+  want_init=0
+  case "$init_mode" in
+    yes) want_init=1 ;;
+    no)  want_init=0 ;;
+    ask)
+      if [ "$dry_run" = 1 ]; then
+        want_init=1   # report the intent only; nothing is written
+      elif [ "$tty_ok" = 1 ]; then
+        printf '\n  No OpenSpec root in %s.\n  Initialise it now with tools: %s ? [Y/n] ' "$project" "$tools" >&2
+        reply=""; read -r reply || reply=""
+        case "$reply" in ''|y|Y|yes|YES) want_init=1 ;; *) want_init=0 ;; esac
+      fi ;;
+  esac
+
+  if [ "$want_init" = 0 ]; then
+    echo "openspec-flow: no OpenSpec root found from $project" >&2
+    echo "  Initialise one first:  (cd '$project' && openspec init . --tools $tools)" >&2
+    echo "  Or re-run with --init to have this launcher do it." >&2
+    exit 2
+  fi
+
+  if [ "$dry_run" = 1 ]; then
+    echo "  would init: (cd '$project' && openspec init . --tools $tools --force)"
+    openspec_root="$project"
+  else
+    echo "  initialising OpenSpec in $project (tools: $tools)" >&2
+    init_out=$(cd "$project" && openspec init . --tools "$tools" --force 2>&1); init_rc=$?
+    # An unpatched or freshly upgraded OpenSpec rejects 'kimchi'. Validation runs
+    # before anything is written, so retrying without it is safe.
+    if [ $init_rc -ne 0 ] && printf '%s' "$init_out" | grep -q 'Invalid tool'; then
+      fallback=$(printf '%s\n' "$tools" | tr ',' '\n' | grep -v '^kimchi$' | paste -sd, -)
+      [ -n "$fallback" ] || fallback="none"
+      echo "  kimchi is not a valid tool in this OpenSpec build; retrying with: $fallback" >&2
+      echo "  To add native Kimchi support: $PLUGIN_ROOT/scripts/patch-openspec-kimchi.sh apply" >&2
+      init_out=$(cd "$project" && openspec init . --tools "$fallback" --force 2>&1); init_rc=$?
+    fi
+    if [ $init_rc -ne 0 ]; then
+      printf '%s\n' "$init_out" | sed 's/^/    /' >&2
+      die "openspec init failed"
+    fi
+    printf '%s\n' "$init_out" | grep -E 'Setup complete|Config:|skills' | sed 's/^/    /' >&2
+    openspec_root=$(find_openspec_root "$project") \
+      || die "openspec init reported success but created no openspec/ root"
+  fi
+fi
+
+state_dir="$openspec_root/.herdr"
+log_file="$state_dir/openspec-flow.log"
+state_file="$state_dir/openspec-flow.json"
+
 # ------------------------------------------------------------ pane selection
 
 pane_exists() {
@@ -226,6 +319,7 @@ plan() {
   preset    : $preset_num  →  $orch_kind (orchestrator)  |  $impl_kind (implementer)
   intent    : $intent
   workspace : ${workspace:-<focused>}
+  openspec  : $openspec_root
   topology  : orchestrator | implementer  over  full-width monitor
   base pane : $caller$([ "$new_tab" = 1 ] && echo "  (busy → new tab created)" || echo "  (free → becomes orchestrator)")
   state     : $state_file

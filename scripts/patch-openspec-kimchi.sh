@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# patch-openspec-kimchi.sh — add native "Kimchi" support to an installed OpenSpec CLI.
+#
+# OpenSpec 1.6 ships no Kimchi adapter: `openspec init --tools kimchi` fails with
+# "Invalid tool(s)", and the nearest alias (`kimi`) writes to `.kimi/`, which
+# Kimchi does not read. Kimchi reads project skills from `.kimchi/skills/`.
+#
+# The whole tool registry is one exported array, `AI_TOOLS` in
+# `dist/core/config.js`. Everything else derives from it:
+#   - `--tools` validation  -> getToolsWithSkillsDir() = AI_TOOLS.filter(t => t.skillsDir)
+#   - the interactive picker
+#   - the skills output path -> path.join(project, tool.skillsDir, 'skills')
+#   - command adapters are optional (absent adapter => "Commands skipped ... (no adapter)")
+#
+# So one array entry is a complete, upstream-shaped Kimchi adapter.
+#
+# NOTE: this edits a globally installed npm package, so a later
+# `npm i -g @fission-ai/openspec` overwrites it. Re-run this script after an
+# upgrade. `--revert` restores the backup.
+#
+# Usage:
+#   scripts/patch-openspec-kimchi.sh [status|apply|revert]
+set -uo pipefail
+
+ENTRY="    { name: 'Kimchi', value: 'kimchi', available: true, successLabel: 'Kimchi', skillsDir: '.kimchi' },"
+ANCHOR="value: 'kilocode'"
+MARKER="value: 'kimchi'"
+
+die() { echo "patch-openspec-kimchi: $*" >&2; exit 1; }
+
+# Resolve the installed @fission-ai/openspec package directory.
+find_pkg() {
+  local bin target
+  bin=$(command -v openspec) || return 1
+  target=$(readlink -f "$bin" 2>/dev/null || echo "$bin")
+  # <pkg>/bin/openspec.js -> <pkg>
+  local dir; dir=$(dirname "$target")
+  while [ -n "$dir" ] && [ "$dir" != "/" ]; do
+    if [ -f "$dir/package.json" ] && grep -q '"@fission-ai/openspec"' "$dir/package.json" 2>/dev/null; then
+      printf '%s\n' "$dir"; return 0
+    fi
+    dir=$(dirname "$dir")
+  done
+  return 1
+}
+
+PKG=$(find_pkg) || die "could not locate an installed @fission-ai/openspec package"
+CONFIG="$PKG/dist/core/config.js"
+BACKUP="$PKG/dist/core/config.js.orig-kimchi"
+[ -f "$CONFIG" ] || die "tool registry not found at $CONFIG"
+
+is_patched() { grep -q "$MARKER" "$CONFIG"; }
+
+validate_js() {
+  # config.js is ESM (package.json has "type": "module"); node --check parses it
+  # as a module when resolved from inside the package directory.
+  ( cd "$PKG" && node --check dist/core/config.js ) 2>/dev/null
+}
+
+case "${1:-apply}" in
+  status)
+    echo "package : $PKG"
+    echo "registry: $CONFIG"
+    if is_patched; then
+      echo "state   : PATCHED — kimchi is available as a tool"
+      grep -n "$MARKER" "$CONFIG" | sed 's/^/          /'
+    else
+      echo "state   : NOT PATCHED — 'kimchi' is not a valid --tools value"
+    fi
+    [ -f "$BACKUP" ] && echo "backup  : $BACKUP" || echo "backup  : (none)"
+    ;;
+
+  apply)
+    if is_patched; then
+      echo "already patched — nothing to do ($CONFIG)"
+      exit 0
+    fi
+    [ -f "$BACKUP" ] || cp "$CONFIG" "$BACKUP" || die "could not write backup $BACKUP"
+    # mktemp creates 0600 and mv would keep that, so remember the original mode
+    # (npm installs are typically 0644) and restore it after the swap.
+    orig_mode=$(stat -c '%a' "$CONFIG" 2>/dev/null || stat -f '%Lp' "$CONFIG" 2>/dev/null || echo '')
+    # Insert directly after the kilocode entry.
+    if ! grep -q "$ANCHOR" "$CONFIG"; then
+      die "anchor ($ANCHOR) not found — OpenSpec's registry changed shape; patch by hand"
+    fi
+    tmp=$(mktemp)
+    awk -v entry="$ENTRY" -v anchor="$ANCHOR" '
+      { print }
+      $0 ~ anchor && !done { print entry; done=1 }
+    ' "$CONFIG" > "$tmp" || { rm -f "$tmp"; die "edit failed"; }
+    mv -f "$tmp" "$CONFIG"
+    [ -n "$orig_mode" ] && chmod "$orig_mode" "$CONFIG" 2>/dev/null || true
+
+    if ! validate_js; then
+      echo "patch-openspec-kimchi: patched file failed to parse; restoring backup" >&2
+      cp "$BACKUP" "$CONFIG"
+      die "reverted"
+    fi
+    echo "patched: $CONFIG"
+    echo "  + $ENTRY"
+    echo "backup : $BACKUP"
+    echo
+    echo "Verify with:  openspec init . --tools kimchi --force   (in a throwaway dir)"
+    ;;
+
+  revert)
+    [ -f "$BACKUP" ] || die "no backup at $BACKUP — nothing to revert"
+    orig_mode=$(stat -c '%a' "$CONFIG" 2>/dev/null || stat -f '%Lp' "$CONFIG" 2>/dev/null || echo '')
+    cp "$BACKUP" "$CONFIG" || die "revert failed"
+    [ -n "$orig_mode" ] && chmod "$orig_mode" "$CONFIG" 2>/dev/null || true
+    validate_js || die "restored file failed to parse (backup may be corrupt)"
+    echo "reverted: $CONFIG (restored from $BACKUP)"
+    ;;
+
+  -h|--help|help)
+    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+
+  *)
+    echo "usage: patch-openspec-kimchi.sh [status|apply|revert]" >&2
+    exit 2
+    ;;
+esac
