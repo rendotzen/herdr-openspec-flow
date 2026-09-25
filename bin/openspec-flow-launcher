@@ -40,7 +40,11 @@ die() { echo "openspec-flow: $*" >&2; exit 2; }
 
 mode_num=""; preset_num=""; intent=""; intent_set=0; max_loops="$MAX_LOOPS_DEFAULT"
 dry_run=0; assume_yes=0; want_monitor=1; project_arg=""; caller_arg=""
-monitor_view="stream"     # stream | grouped
+# The sectioned view is the default: it is the one the flow reads best in.
+# "stream" remains available as an append-only log that keeps scrollback.
+monitor_view="${OPENSPEC_FLOW_MONITOR_VIEW:-grouped}"   # grouped | stream
+view_set=0
+[ -n "${OPENSPEC_FLOW_MONITOR_VIEW:-}" ] && view_set=1
 init_mode="ask"          # ask | yes | no
 
 while [ $# -gt 0 ]; do
@@ -48,7 +52,7 @@ while [ $# -gt 0 ]; do
     --mode)        mode_num="${2:-}"; shift 2 ;;
     --preset)      preset_num="${2:-}"; shift 2 ;;
     --intent)      intent="${2:-}"; intent_set=1; shift 2 ;;
-    --monitor-view) monitor_view="${2:-stream}"; shift 2 ;;
+    --monitor-view) monitor_view="${2:-grouped}"; view_set=1; shift 2 ;;
     --max-loops)   max_loops="${2:-}"; shift 2 ;;
     --cwd)         project_arg="${2:-}"; shift 2 ;;
     --caller-pane) caller_arg="${2:-}"; shift 2 ;;
@@ -72,6 +76,8 @@ Options:
   --init              if the project has no OpenSpec root, create one
   --no-init           never create one; fail with instructions instead
   --no-monitor        skip the flow monitor pane
+  --monitor-view <grouped|stream>
+                      sectioned twin-column view (default) or one arrow stream
   --yes               skip the confirmation prompt
   --dry-run           print the plan and exit without touching anything
 
@@ -167,6 +173,22 @@ EOF
   esac
 }
 
+ask_view() {
+  cat <<EOF
+
+  Flow monitor view
+    [1] Twin columns   orchestrator | implementer, handoffs drawn as arrows
+    [2] Arrow stream   one chronological log (keeps scrollback; redraws nothing)
+EOF
+  printf '  select [1-2] (default 1): ' >&2
+  local r; read -r r || r=""
+  case "${r:-1}" in
+    1) monitor_view="grouped" ;;
+    2) monitor_view="stream" ;;
+    *) echo "  invalid selection '${r}'" >&2; ask_view; return ;;
+  esac
+}
+
 if [ -z "$mode_num" ] || [ -z "$preset_num" ] || [ "$intent_set" != 1 ]; then
   if [ "$tty_ok" != 1 ]; then
     die "no TTY and missing configuration — pass --mode, --preset and --intent (use --intent '' to have the orchestrator ask)"
@@ -174,6 +196,7 @@ if [ -z "$mode_num" ] || [ -z "$preset_num" ] || [ "$intent_set" != 1 ]; then
   banner
   [ -n "$mode_num" ]   || ask_mode
   [ -n "$preset_num" ] || ask_preset
+  if [ "$view_set" != 1 ]; then ask_view; fi
   if [ "$intent_set" != 1 ]; then
     printf '\n  Change / feature intent\n  (blank = the orchestrator will ask you in its pane)\n  > ' >&2
     read -r intent || intent=""

@@ -16,11 +16,14 @@ archive.
 | - verification            | - ticks off tasks.md      |
 | - archive                 |                           |
 +---------------------------+---------------------------+
-| FLOW MONITOR — full width, real-time ASCII stream      |
-| [16:50:34] ── ORCHESTRATOR ─── 🔍 explore ──> kickoff  |
-| [16:51:02] ── ORCHESTRATOR ─── apply ──> IMPLEMENTER   |
-| [16:58:11] <── IMPLEMENTER ─── completed ── ORCHESTR…  |
-| [16:58:40] ── ORCHESTRATOR ─── ✓ verified ──> …        |
+| FLOW MONITOR — full width, twin columns, live                  |
+| ORCHESTRATOR (agy)              │ IMPLEMENTER (opencode)       |
+| [16:50:34] explore  surveyed…   │                              |
+| [16:51:02] loop #1 ─────────────┼────> IMPLEMENTER  handoff    |
+|                                 │ [16:58:11] progress 1.1-1.2   |
+| [16:58:11] <────────────────────┼── completed: all tasks ticked |
+| [16:58:40] verified  passed     │                              |
+| ▶ ORCHESTRATOR   verified: passed all checks                   |
 +--------------------------------------------------------+
 ```
 
@@ -77,8 +80,37 @@ workspace** instead of overwriting your work.
 | `--cwd <path>` `--caller-pane <id>` | override what gets resolved |
 | `--max-loops <n>` | circuit-breaker cap (default 5) |
 | `--no-monitor` | skip the monitor pane |
+| `--monitor-view grouped\|stream` | sectioned twin-column view (**default**) or one append-only arrow stream |
 | `--yes` | skip the confirmation prompt |
 | `--dry-run` | print the plan, touch nothing |
+
+## The two monitor views
+
+`flow-monitor.py` renders the session event log in one of two ways. Both read
+the same append-only log, so you can replay either one at any time:
+
+**`--grouped` (default)** — `ORCHESTRATOR` on the left, `IMPLEMENTER` on the
+right, with cross-agent handoffs drawn as arrows at the divider:
+
+```
+| [17:33:12] proposal  change registered  |                                  |
+| [17:34:05] loop #1 ─────────────────────┼────> IMPLEMENTER  handoff        |
+|                                         | [17:36:48] progress 1.1-1.2 done |
+| [17:38:44] <────────────────────────────┼── completed: all tasks ticked    |
+```
+
+Rows stay in a single merged chronology — only the column differs — so a retry
+stays visibly adjacent to the failure that caused it. The newest event is also
+echoed at full width in a footer, since each column is only half the pane.
+Trade-off: it redraws in place, so the pane keeps no scrollback.
+
+**`--stream`** — one chronological arrow log (`── ORCHESTRATOR ──> …`),
+append-only, so the pane keeps full scrollback. Pick it with
+`--monitor-view stream`, or `OPENSPEC_FLOW_MONITOR_VIEW=stream`.
+
+The implementer column is filled by `openspec-flow-ctl note "<progress>"`, which
+the handoff prompt asks the implementer to call as it finishes tasks. Without
+those events a column can only show that the agent settled.
 
 ## OpenSpec project setup
 
