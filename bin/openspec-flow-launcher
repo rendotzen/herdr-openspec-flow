@@ -567,7 +567,10 @@ if [ "$orch_kind" = pi ] || [ "$impl_kind" = pi ]; then
 fi
 
 if [ "$new_tab" = 1 ]; then
-  created=$(hdr tab create --workspace "$workspace" --cwd "$openspec_root" --label "OpenSpec Flow" --no-focus) \
+  # --env here too: the tab's root pane becomes the orchestrator, and unlike a
+  # pane split there is no other chance to give it the session environment.
+  created=$(hdr tab create --workspace "$workspace" --cwd "$openspec_root" --label "OpenSpec Flow" \
+              "${env_args[@]}" --no-focus) \
     || die "tab create failed"
   base_pane=$(printf '%s' "$created" | jq -r '.result.root_pane.pane_id // empty')
   [ -n "$base_pane" ] || die "tab create returned no root pane"
@@ -670,6 +673,27 @@ if [ -n "$monitor_pane" ]; then
     # A monitor failure must not abort the flow.
     emit system "monitor" "could not start the flow monitor in $monitor_pane" "error"
   fi
+fi
+
+# ------------------------------------------------- orchestrator pane env push
+
+# `agent start` has no --env of its own, and the orchestrator's pane may be a
+# pre-existing shell (the caller pane) rather than a split we control — so it is
+# the one pane that can miss the session environment. Push the exports into that
+# interactive shell directly: `agent start` runs as its child and inherits them.
+# Harmless when the tab-create path already set the same variables.
+env_export_cmd=""
+n=${#env_args[@]}
+i=1
+while [ "$i" -lt "$n" ]; do
+  kv="${env_args[$i]}"
+  env_export_cmd+="export ${kv%%=*}=$(printf '%q' "${kv#*=}"); "
+  i=$((i + 2))
+done
+if hdr pane run "$orch_pane" "${env_export_cmd%"; "}"; then
+  sleep 1   # let the shell return to its prompt before agent start probes it
+else
+  emit system "env-push" "could not push session env into the orchestrator pane — ctl may fail there" "error"
 fi
 
 # -------------------------------------------------------------------- agents

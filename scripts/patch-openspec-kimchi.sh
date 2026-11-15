@@ -62,6 +62,20 @@ CONFIG="$PKG/dist/core/config.js"
 BACKUP="$PKG/dist/core/config.js.orig-kimchi"
 [ -f "$CONFIG" ] || die "tool registry not found at $CONFIG"
 
+# The npm install is patchable; the standalone installer ships a compiled
+# binary that is not. If the standalone binary wins on PATH, the patch below
+# succeeds but the default `openspec` command ignores it — say so loudly
+# instead of reporting a PATCHED state that changes nothing.
+active_target=$(readlink -f "$(command -v openspec 2>/dev/null)" 2>/dev/null || true)
+case "$active_target" in
+  "$PKG"/*|'') ;;
+  *)
+    echo "note: 'openspec' on PATH is $active_target — likely the standalone binary," >&2
+    echo "      which cannot be patched and shadows the npm install at $PKG." >&2
+    echo "      This patch has NO effect on the default openspec command; put the" >&2
+    echo "      npm bin first on PATH or uninstall the standalone binary first." >&2 ;;
+esac
+
 is_patched() { grep -q "$MARKER" "$CONFIG"; }
 
 validate_js() {

@@ -1,14 +1,16 @@
 # herdr-openspec-flow
 
-Automated OpenSpec orchestration for [Herdr](https://herdr.dev). One command
-turns your active workspace into a three-pane planner/worker flow with a live
-ASCII monitor, then drives a change through explore → propose → apply → verify →
-archive.
+![Herdr](https://img.shields.io/badge/herdr-%E2%89%A50.7.1-blue) ![OpenSpec](https://img.shields.io/badge/OpenSpec-1.17%20%7C%202.0-blueviolet) ![License](https://img.shields.io/badge/license-MIT-green) ![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos-lightgrey)
+
+Automated [OpenSpec](https://openspec.dev) orchestration for
+[Herdr](https://herdr.dev). One command turns your active workspace into a
+three-pane planner/worker flow with a live ASCII monitor, then drives a change
+through explore → propose → apply → verify → archive.
 
 ```
 +---------------------------+---------------------------+
 | ORCHESTRATOR (planner)    | IMPLEMENTER (worker)      |
-| agy / claude / codex      | opencode / codex / agy    |
+| agy / claude / codex / pi | opencode / codex / agy / pi |
 |                           |                           |
 | - explore (§1)            | - openspec instructions   |
 | - propose proposal/specs/ |   apply <change>          |
@@ -34,10 +36,37 @@ archive.
   [OpenSpec 2.0 compatibility](#openspec-20-compatibility))
 - `jq`, `python3`, and `bash`
 
+## Why this plugin
+
+Herdr already lets you split panes and run agents side by side — and other
+plugins (e.g. Walkietalkie) do generic orchestrator/worker delegation. This
+plugin is **spec-driven**: the plan is a real OpenSpec change, so the whole loop
+has contracts a chat handoff doesn't.
+
+- **The tasks file is the contract.** The implementer receives `tasks.md`
+  checkboxes, not a chat summary — nothing gets lost in paraphrase.
+- **Verification is mechanical.** `openspec validate`, task counts, your test
+  and lint commands — checked every loop, not trusted.
+- **Cost-aware apply.** Auto model mode sizes the implementer to the change:
+  a 3-task fix gets the flash/haiku tier, a 60-task epic gets the big model.
+- **Nothing archives unattended.** The loop can run itself; the archive decision
+  never does.
+- **You can see all of it.** The twin-column monitor shows handoffs as arrows,
+  implementer progress per task, and every gate.
+
 ## Install
 
+**From the Herdr plugin index** (once published — this repo carries the
+`herdr-plugin` topic and a parseable `herdr-plugin.toml`):
+
 ```bash
-herdr plugin link ~/CodingMain/herdr-openspec-flow
+herdr plugin install <owner>/herdr-openspec-flow
+```
+
+**From a local checkout** (development):
+
+```bash
+herdr plugin link /path/to/herdr-openspec-flow
 
 # install the orchestrator skill where agents look for skills
 scripts/link-skill.sh install     # or: status | uninstall
@@ -257,13 +286,20 @@ scripts/patch-openspec-kimchi.sh revert   # restore the backup
 ```
 
 `openspec init . --tools kimchi` then works and `kimchi` appears in the
-interactive picker, producing exactly the layout your `cryptarmoury` project
-already uses:
+interactive picker, producing:
 
 ```
 openspec/{config.yaml, changes/, changes/archive/, specs/}
 .kimchi/skills/openspec-{explore,propose,apply-change,archive-change,update-change,sync-specs}/SKILL.md
 ```
+
+**Caveat — the standalone binary.** OpenSpec's standalone installer ships a
+compiled binary that cannot be patched, and if it comes first on PATH it
+**shadows** the npm install (the patch reports PATCHED while the default
+`openspec` command ignores it). `patch-openspec-kimchi.sh status` detects this
+and warns. Make sure `command -v openspec` resolves to the npm install before
+patching. The launcher tolerates an unpatched CLI either way: it drops `kimchi`
+from the tool list, warns, and continues.
 
 Kimchi registers no slash-command adapter, so the CLI reports
 `Commands skipped for: kimchi (no adapter)` — expected, since Kimchi consumes
