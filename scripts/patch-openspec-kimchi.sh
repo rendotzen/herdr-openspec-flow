@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # patch-openspec-kimchi.sh — add native "Kimchi" support to an installed OpenSpec CLI.
 #
-# OpenSpec 1.6 ships no Kimchi adapter: `openspec init --tools kimchi` fails with
-# "Invalid tool(s)", and the nearest alias (`kimi`) writes to `.kimi/`, which
-# Kimchi does not read. Kimchi reads project skills from `.kimchi/skills/`.
+# OpenSpec 1.17 ships a native 'pi' adapter, but no 'kimchi' adapter:
+# `openspec init --tools kimchi` fails with "Invalid tool(s)", and the nearest
+# alias (`kimi`) writes to `.kimi/`, which Kimchi does not read. Kimchi reads
+# project skills from `.kimchi/skills/`.
 #
 # The whole tool registry is one exported array, `AI_TOOLS` in
 # `dist/core/config.js`. Everything else derives from it:
@@ -30,17 +31,24 @@ die() { echo "patch-openspec-kimchi: $*" >&2; exit 1; }
 
 # Resolve the installed @fission-ai/openspec package directory.
 find_pkg() {
-  local bin target
-  bin=$(command -v openspec) || return 1
-  target=$(readlink -f "$bin" 2>/dev/null || echo "$bin")
-  # <pkg>/bin/openspec.js -> <pkg>
-  local dir; dir=$(dirname "$target")
-  while [ -n "$dir" ] && [ "$dir" != "/" ]; do
-    if [ -f "$dir/package.json" ] && grep -q '"@fission-ai/openspec"' "$dir/package.json" 2>/dev/null; then
-      printf '%s\n' "$dir"; return 0
-    fi
-    dir=$(dirname "$dir")
-  done
+  local bin target dir
+  if bin=$(command -v openspec); then
+    target=$(readlink -f "$bin" 2>/dev/null || echo "$bin")
+    # <pkg>/bin/openspec.js -> <pkg>
+    dir=$(dirname "$target")
+    while [ -n "$dir" ] && [ "$dir" != "/" ]; do
+      if [ -f "$dir/package.json" ] && grep -q '"@fission-ai/openspec"' "$dir/package.json" 2>/dev/null; then
+        printf '%s\n' "$dir"; return 0
+      fi
+      dir=$(dirname "$dir")
+    done
+  fi
+
+  # Fallback: check global npm package root (e.g. when `openspec` on PATH is the standalone binary)
+  local npm_root
+  if npm_root=$(npm root -g 2>/dev/null) && [ -d "$npm_root/@fission-ai/openspec" ]; then
+    printf '%s\n' "$npm_root/@fission-ai/openspec"; return 0
+  fi
   return 1
 }
 

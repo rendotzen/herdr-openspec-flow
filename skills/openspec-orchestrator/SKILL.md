@@ -99,9 +99,9 @@ change:
 
 Then continue to PHASE 2 with the agreed scope.
 
-## Ground truth: OpenSpec 1.6 command surface
+## Ground truth: OpenSpec 1.17 command surface
 
-Verified against OpenSpec 1.6.0. There is no `openspec explore`,
+Verified against OpenSpec 1.17.0. There is no `openspec explore`,
 `openspec propose` or `openspec apply` — "apply" is an instruction artifact, not
 a subcommand.
 
@@ -118,7 +118,8 @@ a subcommand.
 
 `openspec instructions` accepts only `proposal`, `specs`, `design` and `tasks`.
 `openspec update` is **not** a revision step — it regenerates the AI tool
-instruction files and does not touch a change.
+instruction files and does not touch a change. In OpenSpec 1.17+, command files
+(`/opsx:*`) are deprecated and replaced by skills (`openspec config set delivery skills`).
 
 The `spec-driven` schema orders artifacts `proposal -> specs, design -> tasks`.
 `tasks` is blocked until both `specs` and `design` exist, and
@@ -142,9 +143,13 @@ new capability write it yourself at `<changeRoot>/specs/<capability>/spec.md`.
 Requirements:
 - `proposal.md`, `design.md` and `specs/**/*.md` reflect the real codebase —
   read the code before you describe it.
-- Spec deltas matter: each `specs/<capability>/spec.md` needs delta headers such
-  as `## ADDED Requirements`, and every requirement needs at least one
-  `#### Scenario:` block. A specs file without deltas fails validation.
+- Spec deltas matter: each `specs/<capability>/spec.md` must place requirements
+  under recognized delta headers: `## ADDED Requirements`, `## MODIFIED Requirements`,
+  `## REMOVED Requirements`, or `## RENAMED Requirements` (closed headers like
+  `## ADDED Requirements ##` are also accepted). OpenSpec 1.17 strictly rejects
+  unrecognized delta sections (e.g. `## DEPRECATED Requirements`). Every requirement
+  needs at least one `#### Scenario:` block with GIVEN/WHEN and THEN steps. A specs
+  file without valid deltas fails validation.
 - `tasks.md` is the implementer's contract. Every task must be a checkbox in the
   exact form `- [ ] X.Y description`; tasks not using `- [ ]` are not tracked.
   Keep them small and independently verifiable.

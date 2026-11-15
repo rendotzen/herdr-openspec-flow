@@ -70,7 +70,9 @@ description = "openspec flow"
      proposal, before apply, and after verification.
    - `3` **Hybrid approval** — confirm after the proposal, then run the
      apply → verify loop autonomously.
-2. **Agent combo** — six presets over `agy`, `claude`, `codex`, `opencode`.
+2. **Agent combo** — seven presets over `agy`, `claude`, `codex`, `opencode`,
+   and the pi/kimchi family. Preset 7 runs `pi` with **GLM 5.3** as
+   orchestrator and **GLM 5.3 Flash** as implementer.
 3. **Monitor view** — the twin-column sectioned view, or the append-only stream.
 4. **Intent** — the change request in plain language, or blank to have the
    orchestrator ask.
@@ -98,6 +100,17 @@ Modes `2` and `3` keep normal prompts, since the human is in the loop there.
 prints the exact flags it is about to use before it starts anything, and records
 a `permissions` event in the flow log.
 
+**The pi/kimchi family (preset 7) has no bypass flag.** `pi` — the Node build
+of the kimchi family, same version and same config as your `kimchi` binary —
+accepts neither `--yolo` nor `--auto`; those exist only in the compiled kimchi
+binary, which Herdr cannot start or track (it is not a supported kind, and its
+state extension does not load in the compiled build). Preset 7 therefore runs
+`pi` with `--approve` (trust project-local files) plus the model selection, and
+if the agent prompts for a permission mid-flow the handoff reports `blocked`
+and you answer in the pane. The panes are also given
+`PI_CODING_AGENT_DIR=~/.config/kimchi/harness`, without which `pi` cannot see
+kimchi's models or auth.
+
 `codex`'s flag is documented by its authors as "intended solely for running in
 environments that are externally sandboxed". Herdr panes are not sandboxed,
 and the implementer edits your real repository — treat that pair accordingly.
@@ -122,7 +135,7 @@ tool instruction files and does not touch a change.
 
 | Flag | Effect |
 | --- | --- |
-| `--mode <1\|2\|3>` `--preset <1-6>` `--intent <text>` | skip the menu |
+| `--mode <1\|2\|3>` `--preset <1-7>` `--intent <text>` | skip the menu |
 | `--init` / `--no-init` | create an OpenSpec root without asking / never create one |
 | `--cwd <path>` `--caller-pane <id>` | override what gets resolved |
 | `--max-loops <n>` | circuit-breaker cap (default 5) |
@@ -174,11 +187,13 @@ and `opencode` use their own id) plus `kimchi`. Nothing is written without
 confirmation unless you pass `--init`. Override the whole list with
 `OPENSPEC_FLOW_INIT_TOOLS`.
 
-### Kimchi support
+### Kimchi & Pi support
 
-OpenSpec 1.6 ships **no Kimchi adapter**: `openspec init --tools kimchi` fails
-with `Invalid tool(s)`, and the nearest alias (`kimi`) writes to `.kimi/`, which
-Kimchi does not read. Kimchi reads project skills from `.kimchi/skills/`.
+OpenSpec 1.17 ships a native adapter for `pi` (the Node build of the kimchi
+family), which writes to `.pi/skills/`. However, it ships **no Kimchi adapter**:
+`openspec init --tools kimchi` fails with `Invalid tool(s)`, and the nearest
+alias (`kimi`) writes to `.kimi/`, which Kimchi does not read. Kimchi reads
+project skills from `.kimchi/skills/`.
 
 `scripts/patch-openspec-kimchi.sh` adds a first-class `Kimchi` tool to the
 installed CLI. OpenSpec's entire registry is one exported array — `AI_TOOLS` in

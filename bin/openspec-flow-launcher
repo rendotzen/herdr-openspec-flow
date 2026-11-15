@@ -170,11 +170,12 @@ ask_preset() {
     [4] claude + codex
     [5] agy    + codex
     [6] codex  + agy
+    [7] pi GLM 5.3 + pi GLM 5.3 Flash   (kimchi family; shares kimchi config)
 EOF
-  printf '  select [1-6] (default 1): ' >&2
+  printf '  select [1-7] (default 1): ' >&2
   local r; read -r r || r=""
   case "${r:-1}" in
-    [1-6]) preset_num="$r" ;;
+    [1-7]) preset_num="$r" ;;
     *) echo "  invalid selection '${r}'" >&2; ask_preset; return ;;
   esac
 }
@@ -225,6 +226,9 @@ yolo_flag_for_kind() {
     claude|agy) printf '%s\n' "--dangerously-skip-permissions" ;;
     codex)      printf '%s\n' "--dangerously-bypass-approvals-and-sandbox" ;;
     opencode)   printf '%s\n' "--auto" ;;
+    # pi (the kimchi family's Node build) has NO bypass flag: --yolo/--auto exist
+    # only in the kimchi fork's own binary. If it prompts mid-flow, the handoff
+    # returns exit 4 and the human answers in the pane.
     *)          printf '%s\n' "" ;;
   esac
 }
@@ -237,6 +241,12 @@ else
   yolo=0
 fi
 
+# Per-agent CLI args (passed after `--` in `agent start`), e.g. a model choice.
+# Declared empty up front so "${arr[@]}" is safe under `set -u` on bash >= 4.4.
+orch_agent_args=()
+impl_agent_args=()
+orch_disp=""; impl_disp=""          # optional display labels for the plan
+
 case "$preset_num" in
   1) orch_kind="agy";    impl_kind="opencode" ;;
   2) orch_kind="claude"; impl_kind="opencode" ;;
@@ -244,16 +254,31 @@ case "$preset_num" in
   4) orch_kind="claude"; impl_kind="codex" ;;
   5) orch_kind="agy";    impl_kind="codex" ;;
   6) orch_kind="codex";  impl_kind="agy" ;;
-  *) die "invalid --preset '$preset_num' (expected 1-6)" ;;
+  7) orch_kind="pi";     impl_kind="pi"
+     # --approve trusts project-local files for the run (pi's own flag), so a
+     # fresh project does not stall the agent on its trust prompt.
+     orch_agent_args=(--approve --model glm-5.3)
+     impl_agent_args=(--approve --model glm-5.3-flash)
+     orch_disp="pi · glm-5.3"; impl_disp="pi · glm-5.3-flash" ;;
+  *) die "invalid --preset '$preset_num' (expected 1-7)" ;;
 esac
 
 # Spell the escalation out before anything launches — which flag each agent gets,
 # so a permission bypass is never silent. Built here because it needs the kinds.
+yolo_flag_desc() {
+  local f
+  f=$(yolo_flag_for_kind "$1")
+  if [ -n "$f" ]; then
+    printf '%s\n' "$f"
+  else
+    printf '%s\n' "(no bypass flag exists for '$1' — it may still prompt)"
+  fi
+}
 yolo_note=""
 if [ "$yolo" = 1 ]; then
   yolo_note=$(printf '\n  ! YOLO — the agents will read and write without asking:\n      %s %s\n      %s %s' \
-    "$orch_kind" "$(yolo_flag_for_kind "$orch_kind")" \
-    "$impl_kind" "$(yolo_flag_for_kind "$impl_kind")")
+    "$orch_kind" "$(yolo_flag_desc "$orch_kind")" \
+    "$impl_kind" "$(yolo_flag_desc "$impl_kind")")
 fi
 
 # A blank intent is allowed. The orchestrator then interviews the human in its
@@ -317,7 +342,8 @@ init_tools() {
   for k in "$orch_kind" "$impl_kind"; do
     case "$k" in
       agy|antigravity) tools+=(antigravity) ;;
-      claude|codex|opencode) tools+=("$k") ;;
+      claude|codex|opencode|pi) tools+=("$k") ;;
+      kimchi) ;;      # kimchi tool is appended below; OpenSpec 1.17 natively supports 'pi'
       *) echo "  note: no OpenSpec tool mapping for agent kind '$k'" >&2 ;;
     esac
   done
@@ -433,7 +459,7 @@ plan() {
   cat <<EOF
 
   mode      : $mode_num ($mode_name)
-  preset    : $preset_num  →  $orch_kind (orchestrator)  |  $impl_kind (implementer)
+  preset    : $preset_num  →  ${orch_disp:-$orch_kind} (orchestrator)  |  ${impl_disp:-$impl_kind} (implementer)
   intent    : ${intent:-(none — the orchestrator will ask)}
   workspace : ${workspace:-<focused>}
   agents    : $ORCH_AGENT ($orch_kind) | $IMPL_AGENT ($impl_kind)
@@ -480,6 +506,18 @@ env_args=(
   --env "OPENSPEC_FLOW_MAX_LOOPS=$max_loops"
   --env "OPENSPEC_FLOW_CTL=$CTL"
 )
+
+# The pi agent (the kimchi family's Node build) only sees kimchi's models and
+# auth when pointed at the kimchi harness dir; a fresh pane has none of the
+# env the interactive kimchi session sets, so pass it explicitly.
+if [ "$orch_kind" = pi ] || [ "$impl_kind" = pi ]; then
+  pi_cfg_dir="${PI_CODING_AGENT_DIR:-$HOME/.config/kimchi/harness}"
+  if [ -d "$pi_cfg_dir" ]; then
+    env_args+=(--env "PI_CODING_AGENT_DIR=$pi_cfg_dir")
+  else
+    echo "  note: $pi_cfg_dir not found — pi agents may miss the kimchi models/auth." >&2
+  fi
+fi
 
 if [ "$new_tab" = 1 ]; then
   created=$(hdr tab create --workspace "$workspace" --cwd "$openspec_root" --label "OpenSpec Flow" --no-focus) \
@@ -581,13 +619,23 @@ fi
 # race a freshly created split, so retry briefly. Errors that a retry cannot fix
 # are returned immediately with their code so start_one can explain them.
 start_agent() {
-  local name="$1" kind="$2" pane="$3" attempt=1 out="" code="" yflag
+  local name="$1" kind="$2" pane="$3"
+  shift 3
+  local extra=("$@")
+  local attempt=1 out="" code="" yflag
   yflag=$(yolo_flag_for_kind "$kind")
   local cmd=("$HERDR" agent start "$name" --kind "$kind" --pane "$pane" --timeout 60000)
-  # Arguments after `--` are passed through to the agent CLI, which is how the
-  # permission prompt gets bypassed.
+  # Arguments after `--` are passed through to the agent CLI: the permission
+  # bypass and any model selection.
+  local pass=()
   if [ "$yolo" = 1 ] && [ -n "$yflag" ]; then
-    cmd+=(-- "$yflag")
+    pass+=("$yflag")
+  fi
+  if [ "${#extra[@]}" -gt 0 ]; then
+    pass+=("${extra[@]}")
+  fi
+  if [ "${#pass[@]}" -gt 0 ]; then
+    cmd+=(-- "${pass[@]}")
   fi
   while [ "$attempt" -le 3 ]; do
     out=$("${cmd[@]}" 2>&1)
@@ -608,8 +656,10 @@ start_agent() {
 }
 
 start_one() {
-  local name="$1" kind="$2" pane="$3" role="$4" out code
-  if out=$(start_agent "$name" "$kind" "$pane"); then
+  local name="$1" kind="$2" pane="$3" role="$4"
+  shift 4
+  local out code
+  if out=$(start_agent "$name" "$kind" "$pane" "$@"); then
     emit system "agent-up" "$role $name ($kind) ready in $pane" "starting"
     return 0
   fi
@@ -637,8 +687,8 @@ start_one() {
 }
 
 orch_ok=0; impl_ok=0
-if start_one "$ORCH_AGENT" "$orch_kind" "$orch_pane" "ORCHESTRATOR"; then orch_ok=1; fi
-if start_one "$IMPL_AGENT" "$impl_kind" "$impl_pane" "IMPLEMENTER";  then impl_ok=1; fi
+if start_one "$ORCH_AGENT" "$orch_kind" "$orch_pane" "ORCHESTRATOR" ${orch_agent_args+"${orch_agent_args[@]}"}; then orch_ok=1; fi
+if start_one "$IMPL_AGENT" "$impl_kind" "$impl_pane" "IMPLEMENTER" ${impl_agent_args+"${impl_agent_args[@]}"};  then impl_ok=1; fi
 
 # ------------------------------------------------------------------- kickoff
 
