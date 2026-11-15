@@ -300,11 +300,12 @@ case "$preset_num" in
      impl_model_args=(--model glm-5.3-flash)
      orch_disp="pi · glm-5.3"; impl_disp="pi · glm-5.3-flash" ;;
   8) orch_kind="opencode"; impl_kind="opencode"
-     # opencode's TUI takes no --model flag: each agent's model is pinned via a
-     # per-agent OPENCODE_CONFIG file written in the topology section below and
-     # injected as pane env. Verified against opencode v2.3.0: deepseek
-     # supports the #high variant; mimo-v2.6-flash-free has no variants (its
-     # default is the low-effort flash tier). Both models are free.
+     # The opencode TUI takes no --model flag and ignores OPENCODE_CONFIG env,
+     # so each agent's model is pinned via project config files written in the
+     # topology section below (agent.build overrides the TUI default; the
+     # implementer runs from planning/ so its nearest config wins). Verified
+     # against opencode v2.3.0: deepseek supports the #high variant; mimo has
+     # no variants. Both models are free on the opencode provider.
      orch_oc_model="opencode/deepseek-v4.1-flash-free#high"
      impl_oc_model="opencode/mimo-v2.6-flash-free"
      orch_disp="opencode · deepseek-v4.1-flash-free (free, high)"
@@ -584,24 +585,43 @@ if [ "$orch_kind" = pi ] || [ "$impl_kind" = pi ]; then
   fi
 fi
 
-# Preset 8 (opencode + opencode): pin each agent's model through its own
-# OPENCODE_CONFIG file. Written before the panes exist so the env below can
-# point at them; the implementer's is also recorded in state so auto model
-# mode (pick-impl) can rewrite the tier's model into the same file.
-if [ -n "${orch_oc_model:-}" ] || [ -n "${impl_oc_model:-}" ]; then
-  mkdir -p "$state_dir" || die "cannot create $state_dir"
-fi
+# Preset 8 (opencode + opencode): the opencode TUI honours project configs but
+# ignores OPENCODE_CONFIG / OPENCODE_CONFIG_CONTENT and takes no --model flag.
+# The TUI runs the 'build' agent, whose model overrides the root default — so
+# each agent gets a config pinning agent.build. The implementer runs from the
+# planning/ subdirectory: a project's NEAREST config wins (verified), so its
+# child config overrides the root's. pick-impl rewrites that file in auto mode.
+write_oc_cfg() {  # <path> <provider/model[#variant]>
+  local path="$1" ref="$2"
+  local id="${ref%%#*}" variant="" agent_json
+  [ "$id" != "$ref" ] && variant="${ref#*#}"
+  if [ -n "$variant" ]; then
+    agent_json=$(printf '{ "model": "%s", "variant": "%s" }' "$id" "$variant")
+  else
+    agent_json=$(printf '{ "model": "%s" }' "$id")
+  fi
+  printf '{\n  "$schema": "https://opencode.ai/config.json",\n  "model": "%s",\n  "agent": { "build": %s }\n}\n' \
+    "$id" "$agent_json" > "$path" || die "could not write $path"
+}
+impl_cwd="$openspec_root"
 if [ -n "${orch_oc_model:-}" ]; then
-  orch_oc_cfg="$state_dir/opencode-orchestrator.json"
-  printf '{\n  "$schema": "https://opencode.ai/config.json",\n  "model": "%s"\n}\n' "$orch_oc_model" > "$orch_oc_cfg" \
-    || die "could not write $orch_oc_cfg"
-  orch_env_pairs+=("OPENCODE_CONFIG=$orch_oc_cfg")
+  orch_oc_cfg="$openspec_root/.opencode/opencode.json"
+  if [ -f "$orch_oc_cfg" ]; then
+    echo "  note: $orch_oc_cfg already exists — leaving it; the orchestrator uses its model." >&2
+  else
+    mkdir -p "$openspec_root/.opencode"
+    write_oc_cfg "$orch_oc_cfg" "$orch_oc_model"
+  fi
 fi
 if [ -n "${impl_oc_model:-}" ]; then
-  impl_oc_cfg="$state_dir/opencode-implementer.json"
-  printf '{\n  "$schema": "https://opencode.ai/config.json",\n  "model": "%s"\n}\n' "$impl_oc_model" > "$impl_oc_cfg" \
-    || die "could not write $impl_oc_cfg"
-  impl_env_pairs+=("OPENCODE_CONFIG=$impl_oc_cfg")
+  impl_cwd="$openspec_root/planning"
+  mkdir -p "$impl_cwd/.opencode"
+  impl_oc_cfg="$impl_cwd/.opencode/opencode.json"
+  if [ -f "$impl_oc_cfg" ]; then
+    echo "  note: $impl_oc_cfg already exists — leaving it; the implementer uses its model." >&2
+  else
+    write_oc_cfg "$impl_oc_cfg" "$impl_oc_model"
+  fi
 fi
 
 # The implementer split gets the base env plus its own extras.
@@ -632,7 +652,7 @@ fi
 
 # Step 2: split the top pane right — base pane stays left (orchestrator), the
 # new pane on the right is the implementer.
-s2=$(hdr pane split "$base_pane" --direction right --ratio 0.5 --cwd "$openspec_root" "${impl_split_env[@]}" --no-focus) \
+s2=$(hdr pane split "$base_pane" --direction right --ratio 0.5 --cwd "$impl_cwd" "${impl_split_env[@]}" --no-focus) \
   || die "pane split (right) failed"
 impl_pane=$(printf '%s' "$s2" | jq -r '.result.pane.pane_id // empty')
 [ -n "$impl_pane" ] || die "pane split (right) returned no pane id"
