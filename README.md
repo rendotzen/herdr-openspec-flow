@@ -100,9 +100,14 @@ description = "openspec flow"
      proposal, before apply, and after verification.
    - `3` **Hybrid approval** — confirm after the proposal, then run the
      apply → verify loop autonomously.
-2. **Agent combo** — seven presets over `agy`, `claude`, `codex`, `opencode`,
+2. **Agent combo** — eight presets over `agy`, `claude`, `codex`, `opencode`,
    and the pi/kimchi family. Preset 7 runs `pi` with **GLM 5.3** as
-   orchestrator and **GLM 5.3 Flash** as implementer.
+   orchestrator and **GLM 5.3 Flash** as implementer. Preset 8 runs two
+   `opencode` agents on the **free models**: `deepseek-v4.1-flash-free` (high
+   reasoning) proposes, `mimo-v2.6-flash-free` applies — the whole flow costs
+   nothing. Because opencode's TUI takes no `--model` flag, the launcher pins
+   each agent's model through a per-agent `OPENCODE_CONFIG` file injected as
+   pane env.
 3. **Implementer model** — preset default (starts right away), or
    [auto](#implementer-model-selection) (deferred until the proposal exists,
    then sized to the change).
@@ -207,7 +212,7 @@ tool instruction files and does not touch a change.
 
 | Flag | Effect |
 | --- | --- |
-| `--mode <1\|2\|3>` `--preset <1-7>` `--intent <text>` | skip the menu |
+| `--mode <1\|2\|3>` `--preset <1-8>` `--intent <text>` | skip the menu |
 | `--impl-model default\|auto` | implementer starts now with the preset's model (**default**), or is deferred until the proposal exists and sized to the change |
 | `--init` / `--no-init` | create an OpenSpec root without asking / never create one |
 | `--cwd <path>` `--caller-pane <id>` | override what gets resolved |

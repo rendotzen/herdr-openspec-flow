@@ -332,6 +332,24 @@ cmd_pick_impl() {
   pass_json=$(jq -cn --argjson a "$pre" --argjson b "$tier_args" '$a + $b' 2>/dev/null) \
     || pass_json="$pre"
 
+  # opencode's TUI takes no --model flag, so its tier selection is delivered by
+  # rewriting the per-agent OPENCODE_CONFIG file the pane env points at, and
+  # passing no CLI args. (CLI-arg overrides in the models.json do not apply to
+  # opencode kinds.)
+  if [ "$kind" = "opencode" ]; then
+    local oc_cfg; oc_cfg=$(state_get '.implementer.oc_cfg // empty')
+    if [ -n "$oc_cfg" ]; then
+      local m
+      case "$tier" in
+        heavy) m="opencode/deepseek-v4.1-flash-free#high" ;;
+        *)     m="opencode/mimo-v2.6-flash-free" ;;
+      esac
+      printf '{\n  "$schema": "https://opencode.ai/config.json",\n  "model": "%s"\n}\n' "$m" > "$oc_cfg" \
+        || die "could not rewrite the opencode config at $oc_cfg"
+      pass_json="[]"
+    fi
+  fi
+
   echo "change        : $change  ($total tasks, design $design_lines lines, $delta_files delta spec(s))"
   echo "tier          : $tier"
   echo "model args    : $pass_json  (kind: $kind)"

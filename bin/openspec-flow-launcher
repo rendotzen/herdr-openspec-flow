@@ -77,7 +77,7 @@ while [ $# -gt 0 ]; do
 
 Options:
   --mode <1|2|3>      autonomy mode (skips the menu)
-  --preset <1-7>      agent combo (skips the menu)
+  --preset <1-8>      agent combo (skips the menu)
   --impl-model <default|auto>
                       default: start the implementer now with the preset's model.
                       auto: defer it until the proposal is ready, then pick its
@@ -181,11 +181,12 @@ ask_preset() {
     [5] agy    + codex
     [6] codex  + agy
     [7] pi GLM 5.3 + pi GLM 5.3 Flash   (kimchi family; shares kimchi config)
+    [8] opencode deepseek(free, high) + opencode mimo flash(free)
 EOF
-  printf '  select [1-7] (default 1): ' >&2
+  printf '  select [1-8] (default 1): ' >&2
   local r; read -r r || r=""
   case "${r:-1}" in
-    [1-7]) preset_num="$r" ;;
+    [1-8]) preset_num="$r" ;;
     *) echo "  invalid selection '${r}'" >&2; ask_preset; return ;;
   esac
 }
@@ -298,7 +299,17 @@ case "$preset_num" in
      impl_pre_args=(--approve)
      impl_model_args=(--model glm-5.3-flash)
      orch_disp="pi · glm-5.3"; impl_disp="pi · glm-5.3-flash" ;;
-  *) die "invalid --preset '$preset_num' (expected 1-7)" ;;
+  8) orch_kind="opencode"; impl_kind="opencode"
+     # opencode's TUI takes no --model flag: each agent's model is pinned via a
+     # per-agent OPENCODE_CONFIG file written in the topology section below and
+     # injected as pane env. Verified against opencode v2.3.0: deepseek
+     # supports the #high variant; mimo-v2.6-flash-free has no variants (its
+     # default is the low-effort flash tier). Both models are free.
+     orch_oc_model="opencode/deepseek-v4.1-flash-free#high"
+     impl_oc_model="opencode/mimo-v2.6-flash-free"
+     orch_disp="opencode · deepseek-v4.1-flash-free (free, high)"
+     impl_disp="opencode · mimo-v2.6-flash-free (free)" ;;
+  *) die "invalid --preset '$preset_num' (expected 1-8)" ;;
 esac
 
 # The implementer's full pass-through in default mode: preset pre-args + model.
@@ -554,17 +565,48 @@ env_args=(
   --env "OPENSPEC_FLOW_CTL=$CTL"
 )
 
+# Per-pane extras: variables only ONE agent pane should carry (the monitor and
+# the other agent must not see them). Appended as --env to the right split and
+# pushed into the orchestrator shell alongside env_args.
+orch_env_pairs=()
+impl_env_pairs=()
+
 # The pi agent (the kimchi family's Node build) only sees kimchi's models and
 # auth when pointed at the kimchi harness dir; a fresh pane has none of the
 # env the interactive kimchi session sets, so pass it explicitly.
 if [ "$orch_kind" = pi ] || [ "$impl_kind" = pi ]; then
   pi_cfg_dir="${PI_CODING_AGENT_DIR:-$HOME/.config/kimchi/harness}"
   if [ -d "$pi_cfg_dir" ]; then
-    env_args+=(--env "PI_CODING_AGENT_DIR=$pi_cfg_dir")
+    orch_env_pairs+=("PI_CODING_AGENT_DIR=$pi_cfg_dir")
+    impl_env_pairs+=("PI_CODING_AGENT_DIR=$pi_cfg_dir")
   else
     echo "  note: $pi_cfg_dir not found — pi agents may miss the kimchi models/auth." >&2
   fi
 fi
+
+# Preset 8 (opencode + opencode): pin each agent's model through its own
+# OPENCODE_CONFIG file. Written before the panes exist so the env below can
+# point at them; the implementer's is also recorded in state so auto model
+# mode (pick-impl) can rewrite the tier's model into the same file.
+if [ -n "${orch_oc_model:-}" ] || [ -n "${impl_oc_model:-}" ]; then
+  mkdir -p "$state_dir" || die "cannot create $state_dir"
+fi
+if [ -n "${orch_oc_model:-}" ]; then
+  orch_oc_cfg="$state_dir/opencode-orchestrator.json"
+  printf '{\n  "$schema": "https://opencode.ai/config.json",\n  "model": "%s"\n}\n' "$orch_oc_model" > "$orch_oc_cfg" \
+    || die "could not write $orch_oc_cfg"
+  orch_env_pairs+=("OPENCODE_CONFIG=$orch_oc_cfg")
+fi
+if [ -n "${impl_oc_model:-}" ]; then
+  impl_oc_cfg="$state_dir/opencode-implementer.json"
+  printf '{\n  "$schema": "https://opencode.ai/config.json",\n  "model": "%s"\n}\n' "$impl_oc_model" > "$impl_oc_cfg" \
+    || die "could not write $impl_oc_cfg"
+  impl_env_pairs+=("OPENCODE_CONFIG=$impl_oc_cfg")
+fi
+
+# The implementer split gets the base env plus its own extras.
+impl_split_env=("${env_args[@]}")
+for kv in "${impl_env_pairs[@]}"; do impl_split_env+=(--env "$kv"); done
 
 if [ "$new_tab" = 1 ]; then
   # --env here too: the tab's root pane becomes the orchestrator, and unlike a
@@ -590,7 +632,7 @@ fi
 
 # Step 2: split the top pane right — base pane stays left (orchestrator), the
 # new pane on the right is the implementer.
-s2=$(hdr pane split "$base_pane" --direction right --ratio 0.5 --cwd "$openspec_root" "${env_args[@]}" --no-focus) \
+s2=$(hdr pane split "$base_pane" --direction right --ratio 0.5 --cwd "$openspec_root" "${impl_split_env[@]}" --no-focus) \
   || die "pane split (right) failed"
 impl_pane=$(printf '%s' "$s2" | jq -r '.result.pane.pane_id // empty')
 [ -n "$impl_pane" ] || die "pane split (right) returned no pane id"
@@ -619,6 +661,7 @@ jq -n \
   --arg orch_kind "$orch_kind" --arg orch_pane "$orch_pane" --arg orch_agent "$ORCH_AGENT" \
   --arg impl_kind "$impl_kind" --arg impl_pane "$impl_pane" --arg impl_agent "$IMPL_AGENT" \
   --arg impl_model_mode "$impl_model" \
+  --arg impl_oc_cfg "${impl_oc_cfg:-}" \
   --argjson impl_started "$([ "$impl_model" = auto ] && echo false || echo true)" \
   --argjson impl_yolo "$([ "$yolo" = 1 ] && echo true || echo false)" \
   --argjson impl_pre "$impl_pre_json" \
@@ -635,7 +678,8 @@ jq -n \
      implementer:  {agent: $impl_agent,  kind: $impl_kind,  pane: $impl_pane,
                     model_mode: $impl_model_mode, started: $impl_started,
                     yolo: $impl_yolo, pre_args: $impl_pre,
-                    fallback_model_args: $impl_fallback},
+                    fallback_model_args: $impl_fallback,
+                    oc_cfg: $impl_oc_cfg},
      monitor:      (if $monitor_pane == "" then null else {pane: $monitor_pane} end),
      change: "",
      loop: 0, max_loops: $max_loops,
@@ -682,13 +726,17 @@ fi
 # the one pane that can miss the session environment. Push the exports into that
 # interactive shell directly: `agent start` runs as its child and inherits them.
 # Harmless when the tab-create path already set the same variables.
-env_export_cmd=""
+push_pairs=()
 n=${#env_args[@]}
 i=1
 while [ "$i" -lt "$n" ]; do
-  kv="${env_args[$i]}"
-  env_export_cmd+="export ${kv%%=*}=$(printf '%q' "${kv#*=}"); "
+  push_pairs+=("${env_args[$i]}")
   i=$((i + 2))
+done
+push_pairs+=("${orch_env_pairs[@]}")
+env_export_cmd=""
+for kv in "${push_pairs[@]}"; do
+  env_export_cmd+="export ${kv%%=*}=$(printf '%q' "${kv#*=}"); "
 done
 if hdr pane run "$orch_pane" "${env_export_cmd%"; "}"; then
   sleep 1   # let the shell return to its prompt before agent start probes it
