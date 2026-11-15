@@ -1,6 +1,6 @@
 id = "openspec-flow"
 name = "OpenSpec Flow"
-version = "0.1.0"
+version = "0.2.0"
 min_herdr_version = "0.7.1"
 description = "Orchestrator/implementer OpenSpec flow: a planner agent drives explore -> propose -> apply -> verify -> archive against a worker agent in a sibling pane, with a live ASCII flow monitor in a full-width bottom pane."
 platforms = ["linux", "macos"]

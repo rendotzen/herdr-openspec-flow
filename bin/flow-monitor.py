@@ -135,7 +135,7 @@ class Painter:
         mode_raw = str(state.get("mode") or "")
         mode = MODE_NAMES.get(mode_raw, mode_raw or "?")
 
-        pair = f"{ok} (Orchestrator) \u2500\u2500> {ik} (Implementer)"
+        pair = f"{ok} (Orchestrator) \u2500\u2500> {ik} (Implementer){impl_tag(impl)}"
         mode_line = f"Mode: {mode}" + (f" | Preset {preset}" if preset else "") + f" | {pair}"
         change = state.get("change") or "(not proposed yet)"
         loop = state.get("loop", 0)
@@ -158,6 +158,21 @@ class Painter:
 
 
 # ------------------------------------------------------------------- helpers
+
+def impl_tag(impl: dict) -> str:
+    # Compact suffix for the implementer column: what model it runs, or that it
+    # is deferred (auto model mode starts it only once a proposal exists).
+    if not isinstance(impl, dict):
+        return ""
+    if impl.get("model_mode") == "auto":
+        if impl.get("started") is False:
+            return " \u00b7 deferred"
+        tier = str(impl.get("tier") or "")
+        model = str(impl.get("model") or "")
+        if tier:
+            return f" \u00b7 {tier} {model}" if model else f" \u00b7 {tier}"
+    return ""
+
 
 def icon_for(label: str) -> str:
     return ICONS.get((label or "").strip().lower(), "")
@@ -315,8 +330,9 @@ class Sectioned:
         out.append(full(title))
 
         ok = state.get("orchestrator", {}).get("kind") or "?"
-        ik = state.get("implementer", {}).get("kind") or "?"
-        out.append(pair(f"ORCHESTRATOR ({ok})", f"IMPLEMENTER ({ik})"))
+        impl_state = state.get("implementer", {})
+        ik = impl_state.get("kind") or "?"
+        out.append(pair(f"ORCHESTRATOR ({ok})", f"IMPLEMENTER ({ik}{impl_tag(impl_state)})"))
 
         rows = self.rows[-visible:]
         for r in rows:

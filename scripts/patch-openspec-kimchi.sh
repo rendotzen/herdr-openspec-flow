@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # patch-openspec-kimchi.sh — add native "Kimchi" support to an installed OpenSpec CLI.
 #
-# OpenSpec 1.17 ships a native 'pi' adapter, but no 'kimchi' adapter:
+# OpenSpec ships a native 'pi' adapter (1.17+), but no 'kimchi' adapter:
 # `openspec init --tools kimchi` fails with "Invalid tool(s)", and the nearest
-# alias (`kimi`) writes to `.kimi/`, which Kimchi does not read. Kimchi reads
-# project skills from `.kimchi/skills/`.
+# alias (`kimi`) writes to `.kimi/` (`.kimi-code/` in 2.0), which Kimchi does
+# not read. Kimchi reads project skills from `.kimchi/skills/`.
 #
 # The whole tool registry is one exported array, `AI_TOOLS` in
 # `dist/core/config.js`. Everything else derives from it:
@@ -14,6 +14,11 @@
 #   - command adapters are optional (absent adapter => "Commands skipped ... (no adapter)")
 #
 # So one array entry is a complete, upstream-shaped Kimchi adapter.
+#
+# COMPATIBILITY: verified against 1.17 and 2.0.0 — both keep the same
+# `AI_TOOLS` entry shape and the `value: 'kilocode'` anchor this script patches
+# on. If a future release moves the registry, `apply` fails with "tool registry
+# not found" and nothing is modified.
 #
 # NOTE: this edits a globally installed npm package, so a later
 # `npm i -g @fission-ai/openspec` overwrites it. Re-run this script after an

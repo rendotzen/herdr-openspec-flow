@@ -39,6 +39,11 @@ die() { echo "openspec-flow: $*" >&2; exit 2; }
 # ------------------------------------------------------------------ input ---
 
 mode_num=""; preset_num=""; intent=""; intent_set=0; max_loops="$MAX_LOOPS_DEFAULT"
+# Implementer model: "default" starts the implementer now with the preset's
+# model; "auto" defers it until the proposal exists, then ctl pick-impl starts
+# it with a model tier chosen from the change's size (see openspec-flow-ctl).
+impl_model="${OPENSPEC_FLOW_IMPL_MODEL:-default}"; impl_model_set=0
+[ -n "${OPENSPEC_FLOW_IMPL_MODEL:-}" ] && impl_model_set=1
 dry_run=0; assume_yes=0; want_monitor=1; project_arg=""; caller_arg=""
 # The sectioned view is the default: it is the one the flow reads best in.
 # "stream" remains available as an append-only log that keeps scrollback.
@@ -52,6 +57,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --mode)        mode_num="${2:-}"; shift 2 ;;
     --preset)      preset_num="${2:-}"; shift 2 ;;
+    --impl-model)  impl_model="${2:-}"; impl_model_set=1; shift 2 ;;
     --intent)      intent="${2:-}"; intent_set=1; shift 2 ;;
     --monitor-view) monitor_view="${2:-grouped}"; view_set=1; shift 2 ;;
     --yolo)        yolo_mode="yes"; shift ;;
@@ -71,7 +77,11 @@ while [ $# -gt 0 ]; do
 
 Options:
   --mode <1|2|3>      autonomy mode (skips the menu)
-  --preset <1-6>      agent combo (skips the menu)
+  --preset <1-7>      agent combo (skips the menu)
+  --impl-model <default|auto>
+                      default: start the implementer now with the preset's model.
+                      auto: defer it until the proposal is ready, then pick its
+                      model from the change's size (openspec-flow-ctl pick-impl)
   --intent <text>     change intent (skips the menu)
   --cwd <path>        project directory (default: $OPENSPEC_FLOW_CWD, else $PWD)
   --caller-pane <id>  pane to build the layout from
@@ -180,6 +190,24 @@ EOF
   esac
 }
 
+ask_impl_model() {
+  cat <<EOF
+
+  Implementer model
+    [1] Preset default    the implementer starts now with the preset's model
+    [2] Auto rule-based   the implementer pane stays empty until the proposal is
+                          ready; its model is then chosen from the change's size
+                          (tasks, design, spec deltas) — small change, cheap model
+EOF
+  printf '  select [1-2] (default 1): ' >&2
+  local r; read -r r || r=""
+  case "${r:-1}" in
+    1) impl_model="default" ;;
+    2) impl_model="auto" ;;
+    *) echo "  invalid selection '${r}'" >&2; ask_impl_model; return ;;
+  esac
+}
+
 ask_view() {
   cat <<EOF
 
@@ -203,6 +231,7 @@ if [ -z "$mode_num" ] || [ -z "$preset_num" ] || [ "$intent_set" != 1 ]; then
   banner
   [ -n "$mode_num" ]   || ask_mode
   [ -n "$preset_num" ] || ask_preset
+  [ "$impl_model_set" != 1 ] && ask_impl_model
   if [ "$view_set" != 1 ]; then ask_view; fi
   if [ "$intent_set" != 1 ]; then
     printf '\n  Change / feature intent\n  (blank = the orchestrator will ask you in its pane)\n  > ' >&2
@@ -216,6 +245,11 @@ case "$mode_num" in
   2) mode_name="stage-gated" ;;
   3) mode_name="hybrid" ;;
   *) die "invalid --mode '$mode_num' (expected 1, 2 or 3)" ;;
+esac
+
+case "$impl_model" in
+  default|auto) ;;
+  *) die "invalid --impl-model '$impl_model' (expected default or auto)" ;;
 esac
 
 # YOLO: run the agents with permission prompts disabled so they can read and
@@ -244,8 +278,11 @@ fi
 # Per-agent CLI args (passed after `--` in `agent start`), e.g. a model choice.
 # Declared empty up front so "${arr[@]}" is safe under `set -u` on bash >= 4.4.
 orch_agent_args=()
-impl_agent_args=()
 orch_disp=""; impl_disp=""          # optional display labels for the plan
+# The implementer's pass-through is split so auto model selection can replace
+# the preset's model choice while keeping any non-model args (--approve).
+impl_pre_args=()      # non-model args, applied in every mode
+impl_model_args=()    # the preset's model selection; used verbatim in default mode
 
 case "$preset_num" in
   1) orch_kind="agy";    impl_kind="opencode" ;;
@@ -258,10 +295,14 @@ case "$preset_num" in
      # --approve trusts project-local files for the run (pi's own flag), so a
      # fresh project does not stall the agent on its trust prompt.
      orch_agent_args=(--approve --model glm-5.3)
-     impl_agent_args=(--approve --model glm-5.3-flash)
+     impl_pre_args=(--approve)
+     impl_model_args=(--model glm-5.3-flash)
      orch_disp="pi · glm-5.3"; impl_disp="pi · glm-5.3-flash" ;;
   *) die "invalid --preset '$preset_num' (expected 1-7)" ;;
 esac
+
+# The implementer's full pass-through in default mode: preset pre-args + model.
+impl_agent_args=("${impl_pre_args[@]}" "${impl_model_args[@]}")
 
 # Spell the escalation out before anything launches — which flag each agent gets,
 # so a permission bypass is never silent. Built here because it needs the kinds.
@@ -455,11 +496,17 @@ fi
 
 # --------------------------------------------------------------- plan output
 
+case "$impl_model" in
+  auto) impl_model_line="auto — chosen from the change size after the proposal" ;;
+  *)    impl_model_line="preset default${impl_disp:+ ($impl_disp)}" ;;
+esac
+
 plan() {
   cat <<EOF
 
   mode      : $mode_num ($mode_name)
   preset    : $preset_num  →  ${orch_disp:-$orch_kind} (orchestrator)  |  ${impl_disp:-$impl_kind} (implementer)
+  impl model: $impl_model_line
   intent    : ${intent:-(none — the orchestrator will ask)}
   workspace : ${workspace:-<focused>}
   agents    : $ORCH_AGENT ($orch_kind) | $IMPL_AGENT ($impl_kind)
@@ -555,6 +602,10 @@ hdr pane rename "$impl_pane" "Implementer" >/dev/null 2>&1 || true
 
 mkdir -p "$state_dir" || die "cannot create $state_dir"
 
+# Pass-through args as JSON so ctl pick-impl can replay them later.
+impl_pre_json=$(jq -cn --args '$ARGS.positional' -- "${impl_pre_args[@]}" 2>/dev/null) || impl_pre_json="[]"
+impl_fallback_json=$(jq -cn --args '$ARGS.positional' -- "${impl_model_args[@]}" 2>/dev/null) || impl_fallback_json="[]"
+
 jq -n \
   --arg session "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --arg cwd "$openspec_root" \
@@ -564,6 +615,11 @@ jq -n \
   --arg intent "$intent" \
   --arg orch_kind "$orch_kind" --arg orch_pane "$orch_pane" --arg orch_agent "$ORCH_AGENT" \
   --arg impl_kind "$impl_kind" --arg impl_pane "$impl_pane" --arg impl_agent "$IMPL_AGENT" \
+  --arg impl_model_mode "$impl_model" \
+  --argjson impl_started "$([ "$impl_model" = auto ] && echo false || echo true)" \
+  --argjson impl_yolo "$([ "$yolo" = 1 ] && echo true || echo false)" \
+  --argjson impl_pre "$impl_pre_json" \
+  --argjson impl_fallback "$impl_fallback_json" \
   --arg monitor_pane "$monitor_pane" \
   --arg log "$log_file" --arg state "$state_file" --arg ctl "$CTL" \
   --argjson max_loops "$max_loops" \
@@ -573,7 +629,10 @@ jq -n \
      mode: $mode, mode_num: $mode_num, preset: $preset,
      intent: $intent,
      orchestrator: {agent: $orch_agent, kind: $orch_kind, pane: $orch_pane},
-     implementer:  {agent: $impl_agent,  kind: $impl_kind,  pane: $impl_pane},
+     implementer:  {agent: $impl_agent,  kind: $impl_kind,  pane: $impl_pane,
+                    model_mode: $impl_model_mode, started: $impl_started,
+                    yolo: $impl_yolo, pre_args: $impl_pre,
+                    fallback_model_args: $impl_fallback},
      monitor:      (if $monitor_pane == "" then null else {pane: $monitor_pane} end),
      change: "",
      loop: 0, max_loops: $max_loops,
@@ -686,9 +745,18 @@ start_one() {
   return 1
 }
 
-orch_ok=0; impl_ok=0
+orch_ok=0; impl_ok=0; impl_deferred=0
 if start_one "$ORCH_AGENT" "$orch_kind" "$orch_pane" "ORCHESTRATOR" ${orch_agent_args+"${orch_agent_args[@]}"}; then orch_ok=1; fi
-if start_one "$IMPL_AGENT" "$impl_kind" "$impl_pane" "IMPLEMENTER" ${impl_agent_args+"${impl_agent_args[@]}"};  then impl_ok=1; fi
+if [ "$impl_model" = auto ]; then
+  # Auto model selection: the implementer agent is deferred. ctl pick-impl
+  # starts it (with the tier the change size dictates) once a proposal exists;
+  # the pane keeps its env injection and stays at a bare shell until then.
+  impl_deferred=1
+  emit system "impl-deferred" "implementer deferred — ctl pick-impl starts it after the proposal" "starting"
+  echo "  implementer deferred: ctl pick-impl will start it once the proposal is ready." >&2
+else
+  if start_one "$IMPL_AGENT" "$impl_kind" "$impl_pane" "IMPLEMENTER" ${impl_agent_args+"${impl_agent_args[@]}"};  then impl_ok=1; fi
+fi
 
 # ------------------------------------------------------------------- kickoff
 
@@ -703,6 +771,13 @@ if [ "$orch_ok" = 1 ]; then
   PHASE 2 until you have it."
   fi
 
+  impl_session_line="implementer: $IMPL_AGENT ($impl_kind) in pane $impl_pane"
+  if [ "$impl_model" = auto ]; then
+    impl_session_line="implementer: $IMPL_AGENT ($impl_kind) in pane $impl_pane — DEFERRED, not started yet.
+                 After ctl set-change, run \`$CTL pick-impl\` first: it starts
+                 the implementer with a model tier chosen from the change's size."
+  fi
+
   kickoff=$(cat <<EOF
 OpenSpec Flow kickoff — you are the ORCHESTRATOR (planner).
 
@@ -712,7 +787,7 @@ Read and follow this skill exactly:
 Session
   project:     $openspec_root
   mode:        $mode_num ($mode_name)
-  implementer: $IMPL_AGENT ($impl_kind) in pane $impl_pane
+  $impl_session_line
   helper:      $CTL   (also exported as \$OPENSPEC_FLOW_CTL)
   state:       $state_file
   event log:   $log_file
@@ -749,10 +824,14 @@ fi
 echo
 echo "  OpenSpec Flow is running."
 echo "    orchestrator : $orch_pane ($orch_kind)"
-echo "    implementer  : $impl_pane ($impl_kind)"
+if [ "$impl_deferred" = 1 ]; then
+  echo "    implementer  : $impl_pane ($impl_kind) — deferred; starts after the proposal (pick-impl)"
+else
+  echo "    implementer  : $impl_pane ($impl_kind)"
+fi
 [ -n "$monitor_pane" ] && echo "    monitor      : $monitor_pane"
 echo "    state        : $state_file"
 echo
-[ "$impl_ok" != 1 ] && echo "  NOTE: the implementer agent did not start; handoffs will fail until it does." >&2
+[ "$impl_ok" != 1 ] && [ "$impl_deferred" != 1 ] && echo "  NOTE: the implementer agent did not start; handoffs will fail until it does." >&2
 [ "$orch_ok" != 1 ] && echo "  NOTE: the orchestrator agent did not start; start it manually and read $SKILL_MD" >&2
 exit 0

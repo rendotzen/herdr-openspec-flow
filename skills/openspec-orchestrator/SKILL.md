@@ -37,8 +37,17 @@ Confirm the session before you start:
 jq -r '.intent' "$OPENSPEC_FLOW_STATE"
 ```
 
-`ctl doctor` also reports the implementer's live state. If either agent is not
-running, say so and stop — a handoff to a missing agent fails.
+`ctl doctor` also reports the implementer's live state. If the orchestrator is
+not running, say so and stop. If the **implementer** is not running, check the
+state file first:
+
+```bash
+jq -r '.implementer.model_mode, .implementer.started' "$OPENSPEC_FLOW_STATE"
+```
+
+In `auto` model mode the launcher defers the implementer on purpose — it does
+not exist until you run `ctl pick-impl` in PHASE 3 (below). In `default` mode a
+missing implementer is a real failure: a handoff to a missing agent fails.
 
 ## How your mode changes the loop
 
@@ -99,11 +108,11 @@ change:
 
 Then continue to PHASE 2 with the agreed scope.
 
-## Ground truth: OpenSpec 1.17 command surface
+## Ground truth: OpenSpec 2.0 command surface
 
-Verified against OpenSpec 1.17.0. There is no `openspec explore`,
-`openspec propose` or `openspec apply` — "apply" is an instruction artifact, not
-a subcommand.
+Verified against OpenSpec 2.0.0 (and unchanged from 1.17). There is no
+`openspec explore`, `openspec propose` or `openspec apply` — "apply" is an
+instruction artifact, not a subcommand.
 
 | Purpose | Command |
 | --- | --- |
@@ -118,8 +127,10 @@ a subcommand.
 
 `openspec instructions` accepts only `proposal`, `specs`, `design` and `tasks`.
 `openspec update` is **not** a revision step — it regenerates the AI tool
-instruction files and does not touch a change. In OpenSpec 1.17+, command files
-(`/opsx:*`) are deprecated and replaced by skills (`openspec config set delivery skills`).
+instruction files and does not touch a change. Since OpenSpec 2.0 the `/opsx:*`
+command files are gone entirely and skills live in the project's
+`.agents/skills/`; `openspec config set delivery` is retired and changes
+nothing.
 
 The `spec-driven` schema orders artifacts `proposal -> specs, design -> tasks`.
 `tasks` is blocked until both `specs` and `design` exist, and
@@ -146,7 +157,7 @@ Requirements:
 - Spec deltas matter: each `specs/<capability>/spec.md` must place requirements
   under recognized delta headers: `## ADDED Requirements`, `## MODIFIED Requirements`,
   `## REMOVED Requirements`, or `## RENAMED Requirements` (closed headers like
-  `## ADDED Requirements ##` are also accepted). OpenSpec 1.17 strictly rejects
+  `## ADDED Requirements ##` are also accepted). OpenSpec strictly rejects
   unrecognized delta sections (e.g. `## DEPRECATED Requirements`). Every requirement
   needs at least one `#### Scenario:` block with GIVEN/WHEN and THEN steps. A specs
   file without valid deltas fails validation.
@@ -163,6 +174,21 @@ openspec validate <name> --json     # fix every ERROR before continuing
 ```
 
 ## PHASE 3 — APPLY (hand off; do not implement)
+
+If the state file says `.implementer.model_mode` is `auto` and
+`.implementer.started` is `false`, start the implementer first — it does not
+exist yet:
+
+```bash
+"$OPENSPEC_FLOW_CTL" pick-impl      # no-op in 'default' mode or when already started
+```
+
+It measures the recorded change (task count, design size, spec-delta count),
+maps that onto a fixed tier, and starts the implementer with that tier's model
+— a small change gets the cheap fast model, a large one the bigger one. Check
+its exit code: `0` started, `6` failed to start (retry once; if it fails again,
+tell the human in your pane and stop). The chosen tier and model appear in the
+flow monitor. Then gate and hand off:
 
 ```bash
 "$OPENSPEC_FLOW_CTL" gate apply     # stage-gated mode only

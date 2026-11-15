@@ -17,7 +17,8 @@
 # names, or paths. See `ctl doctor` for what is resolved.
 #
 # Exit codes: 0 ok, 1 check failed, 2 usage/environment error, 3 circuit break,
-#             4 blocked on the human, 5 transfer failure (needs inspection).
+#             4 blocked on the human, 5 transfer failure (needs inspection),
+#             6 implementer start failed (auto model selection).
 set -uo pipefail
 
 SELF_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -142,11 +143,11 @@ cmd_status() {
     "  mode    : \(.mode // "?") | preset \(.preset // "?")",
     "  orch    : \(.orchestrator.agent // "?") (\(.orchestrator.kind // "?")) pane \(.orchestrator.pane // "?")",
     "  impl    : \(.implementer.agent // "?") (\(.implementer.kind // "?")) pane \(.implementer.pane // "?")",
-    "  monitor : pane \(.monitor.pane // "?"))",
+    "  impl M  : \(.implementer.model_mode // "default") | tier \(.implementer.tier // "-") | model \(.implementer.model // "-") | started \(.implementer.started | tostring | if . == "null" then "true" else . end)",
+    "  monitor : pane \(.monitor.pane // "?")",
     "  change  : \(.change // "(not proposed yet)")",
     "  loop    : \(.loop // 0)/\(.max_loops // 5)",
-    "  status  : \(.status // "?")"' "$s" 2>/dev/null \
-    | sed 's/\(monitor : pane [^)]*\))/\1/'
+    "  status  : \(.status // "?")"' "$s" 2>/dev/null
 
   echo
   echo "  OpenSpec changes:"
@@ -201,6 +202,177 @@ cmd_set_change() {  # set-change <change-id>
   [ -f "$(state_path)" ] || warn "no session state; recording change id anyway is not possible"
   state_set --arg c "$1" '.change = $c' || true
   emit out "proposal" "change registered: $1" --agent "$(orch_agent)"
+}
+
+# ----------------------------------------------------- auto implementer model --
+#
+# In `auto` mode the launcher defers the implementer agent until a proposal
+# exists. This section measures the change once it does (tasks, design size,
+# spec-delta count), maps it onto a fixed tier, and starts the implementer with
+# that tier's model. The rules are deterministic — no AI decides, and the
+# orchestrator never picks a model itself.
+
+# Same table as the launcher's yolo_flag_for_kind; duplicated here because ctl
+# runs in the orchestrator/implementer panes, not the launcher popup.
+yolo_flag_for_kind() {
+  case "$1" in
+    claude|agy) printf '%s\n' "--dangerously-skip-permissions" ;;
+    codex)      printf '%s\n' "--dangerously-bypass-approvals-and-sandbox" ;;
+    opencode)   printf '%s\n' "--auto" ;;
+    *)          printf '%s\n' "" ;;
+  esac
+}
+
+# Tier → pass-through args for the implementer kind. A per-project override
+# file (<root>/.herdr/openspec-flow.models.json) wins:
+#   { "light":    { "pi": ["--model", "glm-4-flash"], ... },
+#     "standard": { ... },
+#     "heavy":    { ... } }
+# Built-in defaults cover the kinds we know model names for; kinds without an
+# entry get no args, so their own CLI default applies.
+impl_model_args_for_tier() {  # <tier> <kind> → prints a JSON array
+  local tier="$1" kind="$2"
+  local f; f="$(project_dir)/.herdr/openspec-flow.models.json"
+  if [ -f "$f" ]; then
+    local ov; ov=$(jq -c --arg t "$tier" --arg k "$kind" '.[$t][$k] // empty' "$f" 2>/dev/null || true)
+    if [ -n "$ov" ] && [ "$ov" != "null" ]; then printf '%s\n' "$ov"; return 0; fi
+  fi
+  case "$kind" in
+    pi) case "$tier" in
+          light|standard) printf '%s\n' '["--model","glm-5.3-flash"]' ;;
+          heavy)          printf '%s\n' '["--model","glm-5.3"]' ;;
+        esac ;;
+    claude) case "$tier" in
+          light)    printf '%s\n' '["--model","haiku"]' ;;
+          standard) printf '%s\n' '["--model","sonnet"]' ;;
+          heavy)    printf '%s\n' '["--model","opus"]' ;;
+        esac ;;
+    *) printf '%s\n' '[]' ;;
+  esac
+}
+
+# Fixed tier rules. `total` is the trackable '- [ ]' checkbox count, so it is
+# exactly the work the implementer is being handed.
+impl_tier_for() {  # <change-id> → "tier|total|design_lines|delta_files"
+  local change="$1" p total="" design_lines=0 delta_files=0 croot=""
+  p=$(project_dir)
+  total=$( cd "$p" && openspec list --json 2>/dev/null \
+           | jq -r --arg c "$change" '.changes[]? | select(.name == $c) | .totalTasks' 2>/dev/null || true)
+  local root
+  root=$(cd "$p" && openspec status --change "$change" --json 2>/dev/null \
+         | jq -r '.changeRoot // empty' 2>/dev/null || true)
+  [ -n "$root" ] || root="openspec/changes/$change"
+  croot="$p/$root"
+  if [ -f "$croot/design.md" ]; then
+    design_lines=$(wc -l < "$croot/design.md" 2>/dev/null || echo 0)
+  fi
+  if [ -d "$croot/specs" ]; then
+    delta_files=$(find "$croot/specs" -name 'spec.md' -type f 2>/dev/null | wc -l)
+  fi
+  # Unknown/zero task counts say nothing about size — fall back to the preset's
+  # own model rather than guessing.
+  local tier
+  if [ -z "$total" ] || [ "$total" = "null" ] || [ "$total" -eq 0 ]; then
+    tier="preset"
+  elif [ "$total" -le 4 ] && [ "$design_lines" -eq 0 ] && [ "$delta_files" -eq 0 ]; then
+    tier="light"
+  elif [ "$total" -gt 12 ] || [ "$design_lines" -ge 150 ] || [ "$delta_files" -ge 4 ]; then
+    tier="heavy"
+  else
+    tier="standard"
+  fi
+  printf '%s|%s|%s|%s\n' "$tier" "${total:-?}" "$design_lines" "$delta_files"
+}
+
+# Usage: openspec-flow-ctl pick-impl [--dry-run]
+cmd_pick_impl() {
+  need_jq
+  local dry_run=0
+  [ "${1:-}" = "--dry-run" ] && dry_run=1
+  [ $# -le 1 ] || die "usage: openspec-flow-ctl pick-impl [--dry-run]"
+
+  local mode started
+  mode=$(state_get '.implementer.model_mode // "default"')
+  # jq's `//` treats false as empty, so booleans must go through tostring:
+  # "true"/"false"/"null" (absent → null → already started, legacy state).
+  started=$(state_get '.implementer.started | tostring')
+  if [ "$mode" != "auto" ]; then
+    echo "implementer model mode is 'default' — the agent was started by the launcher; nothing to pick."
+    return 0
+  fi
+  if [ "$started" != "false" ]; then
+    echo "implementer already started — nothing to pick."
+    return 0
+  fi
+
+  local change; change=$(state_get '.change // empty')
+  [ -n "$change" ] || die "no change recorded yet — the orchestrator must run ctl set-change first"
+
+  local agent kind pane pre fallback
+  agent=$(state_get '.implementer.agent // empty')
+  kind=$(state_get '.implementer.kind // empty')
+  pane=$(state_get '.implementer.pane // empty')
+  # Arrays must be read with -c: `jq -r` pretty-prints them across lines,
+  # which --argjson below would reject.
+  pre=$(jq -c '.implementer.pre_args // []' "$(state_path)" 2>/dev/null) || pre="[]"
+  fallback=$(jq -c '.implementer.fallback_model_args // []' "$(state_path)" 2>/dev/null) || fallback="[]"
+  [ -n "$agent" ] && [ -n "$kind" ] && [ -n "$pane" ] \
+    || die "session state is missing implementer agent/kind/pane"
+
+  local metrics tier total design_lines delta_files
+  metrics=$(impl_tier_for "$change")
+  IFS='|' read -r tier total design_lines delta_files <<<"$metrics"
+
+  local tier_args
+  tier_args=$(impl_model_args_for_tier "$tier" "$kind")
+  # No tier entry for this kind (or tier "preset") → the preset's own model.
+  if [ "$tier_args" = "[]" ] || [ -z "$tier_args" ]; then tier_args="$fallback"; fi
+
+  local pass_json
+  pass_json=$(jq -cn --argjson a "$pre" --argjson b "$tier_args" '$a + $b' 2>/dev/null) \
+    || pass_json="$pre"
+
+  echo "change        : $change  ($total tasks, design $design_lines lines, $delta_files delta spec(s))"
+  echo "tier          : $tier"
+  echo "model args    : $pass_json  (kind: $kind)"
+  echo "agent         : $agent in pane $pane"
+
+  if [ "$dry_run" = 1 ]; then
+    echo "dry run: the implementer was not started."
+    return 0
+  fi
+
+  need_herdr
+  local cmd=("$HERDR" agent start "$agent" --kind "$kind" --pane "$pane" --timeout 60000)
+  if [ "$(state_get '.implementer.yolo | tostring')" = "true" ]; then
+    local yflag; yflag=$(yolo_flag_for_kind "$kind")
+    [ -n "$yflag" ] && cmd+=(-- "$yflag")
+  fi
+  local -a pass=()
+  mapfile -t pass < <(jq -r '.[]' <<<"$pass_json" 2>/dev/null)
+  [ "${#pass[@]}" -gt 0 ] && cmd+=(-- "${pass[@]}")
+
+  local out code
+  out=$("${cmd[@]}" 2>&1); code=$?
+  if [ $code -ne 0 ]; then
+    local ecode; ecode=$(printf '%s' "$out" | jq -r '.error.code // empty' 2>/dev/null || true)
+    emit system "impl-start-failed" "implementer $agent did not start (${ecode:-exit $code})" --status error
+    echo "IMPLEMENTER START FAILED: ${ecode:-exit $code}" >&2
+    printf '%s' "$out" | head -c 300 >&2; echo >&2
+    echo "The pane may need a moment after the split, or may sit at a startup dialog." >&2
+    echo "Retry with: openspec-flow-ctl pick-impl" >&2
+    return 6
+  fi
+
+  # The chosen tier/model travels in state so status, the finish menu and the
+  # monitor can show what the implementer is actually running.
+  local model_desc; model_desc=$(jq -r 'if length == 0 then "kind default" else join(" ") end' <<<"$pass_json")
+  state_set --arg t "$tier" --arg m "$model_desc" \
+    '.implementer.started = true | .implementer.tier = $t | .implementer.model = $m' >/dev/null 2>&1 || true
+  state_set '.status = "applying"' >/dev/null 2>&1 || true
+  emit system "impl-started" "implementer $agent started (tier=$tier, $model_desc)"
+  echo "started       : $agent ($model_desc, tier $tier)"
+  return 0
 }
 
 cmd_loop() {
@@ -510,6 +682,8 @@ openspec-flow-ctl — control the OpenSpec orchestrator loop
   status                      session + OpenSpec change status
   doctor                      diagnose environment, root, agents
   set-change <change-id>      record the active change in session state
+  pick-impl [--dry-run]       auto model mode: start the implementer with the
+                              tier the change's size dictates (else a no-op)
   handoff <msg> [--timeout MS] [--force]
                               prompt the implementer and wait for it to settle
   note <message>              log implementer progress for the flow monitor
@@ -529,6 +703,7 @@ case "$cmd" in
   status)     cmd_status "$@" ;;
   doctor)     cmd_doctor "$@" ;;
   set-change) cmd_set_change "$@" ;;
+  pick-impl)  cmd_pick_impl "$@" ;;
   handoff)    cmd_handoff "$@" ;;
   verify)     cmd_verify "$@" ;;
   archive)    cmd_archive "$@" ;;

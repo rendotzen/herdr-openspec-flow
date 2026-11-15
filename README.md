@@ -30,7 +30,8 @@ archive.
 ## Requirements
 
 - Herdr ≥ 0.7.1, with the session running (`HERDR_ENV=1`)
-- `openspec` ≥ 1.6 in the project
+- `openspec` ≥ 1.17 in the project (2.x is supported — see
+  [OpenSpec 2.0 compatibility](#openspec-20-compatibility))
 - `jq`, `python3`, and `bash`
 
 ## Install
@@ -73,8 +74,11 @@ description = "openspec flow"
 2. **Agent combo** — seven presets over `agy`, `claude`, `codex`, `opencode`,
    and the pi/kimchi family. Preset 7 runs `pi` with **GLM 5.3** as
    orchestrator and **GLM 5.3 Flash** as implementer.
-3. **Monitor view** — the twin-column sectioned view, or the append-only stream.
-4. **Intent** — the change request in plain language, or blank to have the
+3. **Implementer model** — preset default (starts right away), or
+   [auto](#implementer-model-selection) (deferred until the proposal exists,
+   then sized to the change).
+4. **Monitor view** — the twin-column sectioned view, or the append-only stream.
+5. **Intent** — the change request in plain language, or blank to have the
    orchestrator ask.
 
 The launcher then resolves your project, checks it has an OpenSpec root, and
@@ -115,6 +119,45 @@ kimchi's models or auth.
 environments that are externally sandboxed". Herdr panes are not sandboxed,
 and the implementer edits your real repository — treat that pair accordingly.
 
+### Implementer model selection
+
+The implementer does the mechanical part — implementing tasks from `tasks.md` —
+so it rarely needs the orchestrator's model. With **auto** model selection the
+launcher still splits the implementer pane but does not start the agent in it.
+Once the proposal exists, the orchestrator runs:
+
+```bash
+"$OPENSPEC_FLOW_CTL" pick-impl
+```
+
+which measures the recorded change and starts the implementer with a model tier
+chosen from **fixed rules** — deterministic, no AI decides:
+
+| Tier | Rule (first match wins) | Model examples |
+| --- | --- | --- |
+| `light` | ≤ 4 tasks **and** no design.md **and** no delta specs | pi → `glm-5.3-flash`; claude → `haiku` |
+| `heavy` | > 12 tasks, or design.md ≥ 150 lines, or ≥ 4 delta spec files | pi → `glm-5.3`; claude → `opus` |
+| `standard` | everything else | pi → `glm-5.3-flash`; claude → `sonnet` |
+| `preset` | change not found / zero trackable tasks — guess nothing | the preset's own model |
+
+Kinds without a built-in model table (`codex`, `opencode`, `agy`) start with
+their CLI's own default. Override any tier per project with
+`<project>/.herdr/openspec-flow.models.json`:
+
+```json
+{
+  "light":    { "pi": ["--model", "glm-4-flash"] },
+  "standard": { "claude": ["--model", "sonnet"] },
+  "heavy":    { "pi": ["--model", "glm-5.3"] }
+}
+```
+
+An entry only needs to exist for the tier/kind you want to change; everything
+else falls back to the built-ins. The chosen tier and model are recorded in the
+session state and shown by `ctl status` and the flow monitor. In `default`
+model mode `pick-impl` is a no-op — the launcher started the implementer with
+the preset's model already.
+
 ### The finish step
 
 Verification passing does **not** archive the change. The orchestrator runs:
@@ -136,6 +179,7 @@ tool instruction files and does not touch a change.
 | Flag | Effect |
 | --- | --- |
 | `--mode <1\|2\|3>` `--preset <1-7>` `--intent <text>` | skip the menu |
+| `--impl-model default\|auto` | implementer starts now with the preset's model (**default**), or is deferred until the proposal exists and sized to the change |
 | `--init` / `--no-init` | create an OpenSpec root without asking / never create one |
 | `--cwd <path>` `--caller-pane <id>` | override what gets resolved |
 | `--max-loops <n>` | circuit-breaker cap (default 5) |
@@ -265,7 +309,7 @@ Unset commands are reported as *skipped*, never silently passed.
 | `herdr-plugin.toml` | manifest: actions `openspec-flow.{start,status,doctor}`, the `launcher` popup pane |
 | `bin/openspec-flow-start` | action entrypoint; resolves the project and opens the launcher popup |
 | `bin/openspec-flow-launcher` | interactive menu (`--mode/--preset/--intent/--dry-run`) and topology builder |
-| `bin/openspec-flow-ctl` | session helper: `handoff`, `verify`, `archive`, `gate`, `stall`, `status`, `doctor` |
+| `bin/openspec-flow-ctl` | session helper: `handoff`, `pick-impl`, `verify`, `archive`, `gate`, `stall`, `status`, `doctor` |
 | `bin/flow-monitor.py` | ASCII flow visualizer (stdlib only) |
 | `scripts/event-emitter.sh` | appends structured flow events (JSON Lines) |
 | `scripts/link-skill.sh` | installs the skill into agent configs |
@@ -284,6 +328,33 @@ herdr plugin action invoke openspec-flow.status   # session + change status
 herdr plugin action invoke openspec-flow.doctor   # diagnose the environment
 "$OPENSPEC_FLOW_CTL" verify <change>              # run the verification criteria
 ```
+
+## OpenSpec 2.0 compatibility
+
+OpenSpec 2.0.0 (released 2026-11-11) is supported. Everything this plugin
+drives is unchanged in 2.0: `new change`, `instructions <artifact|apply>`,
+`status`, `list`, `show`, `validate`, `archive -y --json`, `init --tools`, and
+the whole artifact model (`proposal.md`, `design.md`, `specs/`, `tasks.md`,
+`.openspec.yaml`, `changes/archive/YYYY-MM-DD-<name>`, the
+`## ADDED|MODIFIED|REMOVED|RENAMED Requirements` delta headers, and `- [ ]` /
+`- [x]` task checkboxes).
+
+What 2.0 changes, and what it means here:
+
+- **`/opsx:*` command files are removed** — skills-only delivery, installed in
+  the project's `.agents/skills/`. The orchestrator skill this plugin installs
+  (`scripts/link-skill.sh`) was already skills-based; nothing to migrate.
+- **`openspec config set delivery` is retired** — it warns and changes nothing.
+  Older instructions that suggested switching delivery early are gone from the
+  skill; do not rely on the setting.
+- **Amazon Q tool dropped** (`--tools amazon-q` maps to `kiro`). Not used by any
+  preset here.
+- **The Kimchi patch survives 2.0** — `AI_TOOLS` keeps its entry shape and the
+  `value: 'kilocode'` anchor (`scripts/patch-openspec-kimchi.sh` re-verified).
+  Re-run `apply` after upgrading the CLI, as always. Note 2.0 moved `kimi`'s
+  output dir to `.kimi-code/`; the Kimchi entry is unaffected (it defines its
+  own `.kimchi`).
+- npm installs of 2.0 need Node ≥ 22.12, or use the standalone installer.
 
 ## Note on the OpenSpec command surface
 
