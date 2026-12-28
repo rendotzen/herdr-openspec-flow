@@ -119,7 +119,7 @@ chmod +x "$STUB_BIN/openspec"
 PROJ="$TMP/proj"
 mkdir -p "$PROJ/openspec/changes/demo-change" "$PROJ/.herdr"
 for preset in 1 7 8; do
-  if PATH="$STUB_BIN:$PATH" bash bin/openspec-flow-launcher --mode 1 --preset "$preset" --impl-model auto --intent "test" --cwd "$PROJ" --caller-pane "w1:p1" --dry-run >/dev/null 2>&1; then
+  if PATH="$STUB_BIN:$PATH" HERDR_BIN_PATH="/nonexistent/herdr" bash bin/openspec-flow-launcher --mode 1 --preset "$preset" --impl-model auto --intent "test" --cwd "$PROJ" --caller-pane "w1:p1" --dry-run >/dev/null 2>&1; then
     ok "launcher --dry-run preset $preset"
   else
     fail "launcher --dry-run preset $preset"

@@ -481,22 +481,26 @@ pane_is_free() {
 caller="${caller_arg:-${OPENSPEC_FLOW_CALLER_PANE:-${HERDR_PANE_ID:-}}}"
 workspace="${OPENSPEC_FLOW_WORKSPACE:-${HERDR_WORKSPACE_ID:-}}"
 
-# In a popup pane HERDR_PANE_ID is unset, so resolve the focused tiled pane.
-if ! pane_exists "$caller"; then
-  caller=$("$HERDR" pane current --current 2>/dev/null | jq -r '.result.pane.pane_id // empty' 2>/dev/null || true)
-fi
-if ! pane_exists "$caller"; then
-  if [ -n "$workspace" ]; then
-    caller=$("$HERDR" pane list --workspace "$workspace" 2>/dev/null \
+if [ "$dry_run" = 1 ] && ! command -v "$HERDR" >/dev/null 2>&1; then
+  [ -n "$caller" ] || caller="<dry-run>"
+else
+  # In a popup pane HERDR_PANE_ID is unset, so resolve the focused tiled pane.
+  if ! pane_exists "$caller"; then
+    caller=$("$HERDR" pane current --current 2>/dev/null | jq -r '.result.pane.pane_id // empty' 2>/dev/null || true)
+  fi
+  if ! pane_exists "$caller"; then
+    if [ -n "$workspace" ]; then
+      caller=$("$HERDR" pane list --workspace "$workspace" 2>/dev/null \
+        | jq -r '(.result.panes // []) | map(select(.focused == true)) | .[0].pane_id // empty' 2>/dev/null || true)
+    fi
+  fi
+  if ! pane_exists "$caller"; then
+    caller=$("$HERDR" pane list 2>/dev/null \
       | jq -r '(.result.panes // []) | map(select(.focused == true)) | .[0].pane_id // empty' 2>/dev/null || true)
   fi
+  pane_exists "$caller" || die "could not resolve a calling pane; pass --caller-pane <PANE_ID>"
+  [ -n "$workspace" ] || workspace=$("$HERDR" pane get "$caller" 2>/dev/null | jq -r '.result.pane.workspace_id // empty')
 fi
-if ! pane_exists "$caller"; then
-  caller=$("$HERDR" pane list 2>/dev/null \
-    | jq -r '(.result.panes // []) | map(select(.focused == true)) | .[0].pane_id // empty' 2>/dev/null || true)
-fi
-pane_exists "$caller" || die "could not resolve a calling pane; pass --caller-pane <PANE_ID>"
-[ -n "$workspace" ] || workspace=$("$HERDR" pane get "$caller" 2>/dev/null | jq -r '.result.pane.workspace_id // empty')
 
 # Reusing the caller pane keeps the layout at the intended 3 panes, but only if
 # that pane is a bare shell. If the user's pane is busy (an editor or another
@@ -504,8 +508,10 @@ pane_exists "$caller" || die "could not resolve a calling pane; pass --caller-pa
 # instead of destroying their work.
 base_pane="$caller"
 new_tab=0
-if ! pane_is_free "$caller"; then
-  new_tab=1
+if [ "$dry_run" != 1 ] || command -v "$HERDR" >/dev/null 2>&1; then
+  if ! pane_is_free "$caller"; then
+    new_tab=1
+  fi
 fi
 
 # --------------------------------------------------------------- plan output

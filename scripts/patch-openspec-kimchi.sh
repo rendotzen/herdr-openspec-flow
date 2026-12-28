@@ -57,6 +57,12 @@ find_pkg() {
   return 1
 }
 
+case "${1:-}" in
+  -h|--help|help)
+    sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0 ;;
+esac
+
 PKG=$(find_pkg) || die "could not locate an installed @fission-ai/openspec package"
 CONFIG="$PKG/dist/core/config.js"
 BACKUP="$PKG/dist/core/config.js.orig-kimchi"
