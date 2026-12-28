@@ -104,5 +104,4 @@ if [ $rc -ne 0 ]; then
 fi
 
 echo "openspec-flow: launcher opened in $project"
-[ -n "$out" ] && echo "$out" | grep -q '"ok"' && true
 exit 0

@@ -53,18 +53,20 @@ view_set=0
 yolo_mode="auto"        # auto | yes | no  (auto = bypass permissions in mode 1)
 init_mode="ask"          # ask | yes | no
 
+need_arg() { [ "$2" -ge 2 ] || die "$1 requires a value"; }
+
 while [ $# -gt 0 ]; do
   case "$1" in
-    --mode)        mode_num="${2:-}"; shift 2 ;;
-    --preset)      preset_num="${2:-}"; shift 2 ;;
-    --impl-model)  impl_model="${2:-}"; impl_model_set=1; shift 2 ;;
-    --intent)      intent="${2:-}"; intent_set=1; shift 2 ;;
-    --monitor-view) monitor_view="${2:-grouped}"; view_set=1; shift 2 ;;
+    --mode)        need_arg "$1" $#; mode_num="$2"; shift 2 ;;
+    --preset)      need_arg "$1" $#; preset_num="$2"; shift 2 ;;
+    --impl-model)  need_arg "$1" $#; impl_model="$2"; impl_model_set=1; shift 2 ;;
+    --intent)      need_arg "$1" $#; intent="$2"; intent_set=1; shift 2 ;;
+    --monitor-view) need_arg "$1" $#; monitor_view="$2"; view_set=1; shift 2 ;;
     --yolo)        yolo_mode="yes"; shift ;;
     --no-yolo)     yolo_mode="no";  shift ;;
-    --max-loops)   max_loops="${2:-}"; shift 2 ;;
-    --cwd)         project_arg="${2:-}"; shift 2 ;;
-    --caller-pane) caller_arg="${2:-}"; shift 2 ;;
+    --max-loops)   need_arg "$1" $#; max_loops="$2"; shift 2 ;;
+    --cwd)         need_arg "$1" $#; project_arg="$2"; shift 2 ;;
+    --caller-pane) need_arg "$1" $#; caller_arg="$2"; shift 2 ;;
     --dry-run)     dry_run=1; shift ;;
     --yes|-y)      assume_yes=1; shift ;;
     --no-monitor)  want_monitor=0; shift ;;
@@ -593,15 +595,16 @@ fi
 # child config overrides the root's. pick-impl rewrites that file in auto mode.
 write_oc_cfg() {  # <path> <provider/model[#variant]>
   local path="$1" ref="$2"
-  local id="${ref%%#*}" variant="" agent_json
+  local id="${ref%%#*}" variant=""
   [ "$id" != "$ref" ] && variant="${ref#*#}"
-  if [ -n "$variant" ]; then
-    agent_json=$(printf '{ "model": "%s", "variant": "%s" }' "$id" "$variant")
-  else
-    agent_json=$(printf '{ "model": "%s" }' "$id")
-  fi
-  printf '{\n  "$schema": "https://opencode.ai/config.json",\n  "model": "%s",\n  "agent": { "build": %s }\n}\n' \
-    "$id" "$agent_json" > "$path" || die "could not write $path"
+  mkdir -p "$(dirname "$path")" || die "could not create config dir for $path"
+  jq -n --arg id "$id" --arg variant "$variant" '{
+    "$schema": "https://opencode.ai/config.json",
+    model: $id,
+    agent: {
+      build: (if $variant != "" then { model: $id, variant: $variant } else { model: $id } end)
+    }
+  }' > "$path" || die "could not write $path"
 }
 impl_cwd="$openspec_root"
 if [ -n "${orch_oc_model:-}" ]; then
@@ -708,7 +711,11 @@ jq -n \
    }' > "$state_file" || die "could not write session state"
 
 : > "$log_file"
-emit() { bash "$EMITTER" "$1" "$2" "$3" --log "$log_file" ${4:+--status "$4"} 2>/dev/null || true; }
+emit() {
+  local sargs=()
+  [ -n "${4:-}" ] && sargs=(--status "$4")
+  bash "$EMITTER" "$1" "$2" "$3" --log "$log_file" "${sargs[@]}" 2>/dev/null || true
+}
 
 emit system "session" "mode=$mode_name preset=$preset_num orch=$ORCH_AGENT/$orch_kind impl=$IMPL_AGENT/$impl_kind yolo=$yolo" "starting"
 
@@ -725,9 +732,9 @@ fi
 
 if [ -n "$monitor_pane" ]; then
   mon_cmd="$(printf '%q' "$(command -v python3)") $(printf '%q' "$MONITOR") --log $(printf '%q' "$log_file") --state $(printf '%q' "$state_file")"
-  # "stream" stays the default: the sectioned view redraws in place, which costs
-  # scrollback over a long run. The log is append-only either way, so the other
-  # view can be run against it at any time.
+  # "grouped" (twin columns) is the default; "stream" is append-only and keeps
+  # scrollback over a long run. The log is append-only either way, so either
+  # view can be replayed against it at any time.
   if [ "$monitor_view" = "grouped" ]; then
     mon_cmd="$mon_cmd --grouped"
   fi
@@ -895,7 +902,7 @@ above so the circuit breaker (max $max_loops loops) and the flow monitor stay
 accurate. Do not run the loop by hand.
 EOF
 )
-  jq --argjson n 0 '.status = "running"' "$state_file" > "$state_file.tmp" 2>/dev/null \
+  jq '.status = "running"' "$state_file" > "$state_file.tmp" 2>/dev/null \
     && mv -f "$state_file.tmp" "$state_file" || true
 
   # Submit without --wait: the orchestrator runs the whole flow, which must not

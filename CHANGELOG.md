@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.1 — 2026-12-28
+
+- **Verification hardening (`bin/openspec-flow-ctl`):** `verify` now strictly
+  rejects malformed or empty `openspec validate --json` output and non-numeric
+  task counts instead of risking a false pass.
+- **`pick-impl --dry-run` safety:** `pick-impl --dry-run` no longer mutates
+  `planning/.opencode/opencode.json` for `opencode` presets; real runs now
+  generate valid JSON via `jq` and record the pinned OpenCode model in state.
+- **Launcher & monitor polish:** added missing-value flag guards and `jq`-built
+  OpenCode configs in `openspec-flow-launcher`, fixed stale comments, removed
+  unused import/no-op lines, and initialized monitor `state` mtime cleanly.
+- **Plugin UX & docs:** added the `openspec-flow.install-skill` action to
+  `herdr-plugin.toml`, updated Preset 8 docs to reflect project-local configs,
+  added a complete Herdr usage guide to `README.md`, and documented future
+  scope for JEV / Drex decision-model auto-routing in
+  `docs/decision-model-routing.md` (with secret-safe key detection in
+  `doctor`).
+- **Tests & CI:** added offline smoke/regression suite (`tests/test_flow.sh`)
+  and GitHub Actions workflow (`.github/workflows/ci.yml`).
+
 ## 0.2.0 — 2026-11-15
 
 - **Auto implementer model** (`--impl-model auto` or the launcher menu): the

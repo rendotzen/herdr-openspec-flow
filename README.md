@@ -1,182 +1,167 @@
 # herdr-openspec-flow
 
-![Herdr](https://img.shields.io/badge/herdr-%E2%89%A50.7.1-blue) ![OpenSpec](https://img.shields.io/badge/OpenSpec-1.17%20%7C%202.0-blueviolet) ![License](https://img.shields.io/badge/license-MIT-green) ![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos-lightgrey)
+[![CI](https://github.com/rendotzen/herdr-openspec-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/rendotzen/herdr-openspec-flow/actions/workflows/ci.yml)
+![Herdr](https://img.shields.io/badge/herdr-%E2%89%A50.7.1-blue)
+![OpenSpec](https://img.shields.io/badge/OpenSpec-1.17%20%7C%202.x-blueviolet)
+![License](https://img.shields.io/badge/license-MIT-green)
+![Platform](https://img.shields.io/badge/platform-linux%20%7C%20macos-lightgrey)
 
-Automated [OpenSpec](https://openspec.dev) orchestration for
-[Herdr](https://herdr.dev). One command turns your active workspace into a
-three-pane planner/worker flow with a live ASCII monitor, then drives a change
-through explore → propose → apply → verify → archive.
+Automated [OpenSpec](https://openspec.dev) orchestration plugin for [Herdr](https://herdr.dev). One command turns your active Herdr workspace into a three-pane **planner / worker / live monitor** workflow that drives a change through `explore → propose → apply → verify → archive` with mechanical verification gates, cost-aware model sizing, and a circuit breaker.
 
-```
+```text
 +---------------------------+---------------------------+
 | ORCHESTRATOR (planner)    | IMPLEMENTER (worker)      |
 | agy / claude / codex / pi | opencode / codex / agy / pi |
 |                           |                           |
-| - explore (§1)            | - openspec instructions   |
+| - explore (read-only)     | - openspec instructions   |
 | - propose proposal/specs/ |   apply <change>          |
 |   design/tasks            | - implements the changes  |
-| - verification            | - ticks off tasks.md      |
-| - archive                 |                           |
+| - verification & review   | - ticks off tasks.md      |
+| - human-approved archive  |                           |
 +---------------------------+---------------------------+
-| FLOW MONITOR — full width, twin columns, live                  |
+| FLOW MONITOR — full width, twin columns, live         |
 | ORCHESTRATOR (agy)              │ IMPLEMENTER (opencode)       |
 | [16:50:34] explore  surveyed…   │                              |
 | [16:51:02] loop #1 ─────────────┼────> IMPLEMENTER  handoff    |
-|                                 │ [16:58:11] progress 1.1-1.2   |
-| [16:58:11] <────────────────────┼── completed: all tasks ticked |
+|                                 │ [16:58:11] progress 1.1-1.2  |
+| [16:58:11] <────────────────────┼── completed: all tasks ticked|
 | [16:58:40] verified  passed     │                              |
 | ▶ ORCHESTRATOR   verified: passed all checks                   |
-+--------------------------------------------------------+
++----------------------------------------------------------------+
 ```
+
+## Why This Plugin
+
+Generic multi-agent panes hand off prose summaries that drift. **herdr-openspec-flow** makes the workflow spec-driven:
+
+- **The tasks file is the contract.** The implementer executes `tasks.md` checkboxes directly — nothing gets lost in paraphrase.
+- **Mechanical verification.** Every loop validates `openspec validate --json` (strictly rejecting malformed/empty JSON), task completion counts, and optional test/lint commands.
+- **Cost-aware model tiering.** Auto model mode sizes the implementer after the proposal exists: small fixes get light/free tiers, large changes get heavier tiers.
+- **Human-in-the-loop safety.** Nothing archives unattended; a circuit breaker (default 5 loops) halts non-converging runs.
+- **Zero-dependency live monitor.** Pure Python stdlib ASCII visualizer with twin-column handoff arrows (`--grouped`) and append-only scrollback mode (`--stream`).
+- **8 agent presets** spanning `agy`, `claude`, `codex`, `opencode` (including an all-free preset), and `pi`/`kimchi` GLM models.
 
 ## Requirements
 
-- Herdr ≥ 0.7.1, with the session running (`HERDR_ENV=1`)
-- `openspec` ≥ 1.17 in the project (2.x is supported — see
-  [OpenSpec 2.0 compatibility](#openspec-20-compatibility))
+- [Herdr](https://herdr.dev) ≥ 0.7.1, running inside an active Herdr session (`HERDR_ENV=1`)
+- `openspec` ≥ 1.17 (2.x supported — verified against `2.4.1`)
 - `jq`, `python3`, and `bash`
 
-## Why this plugin
+## How to Use on Herdr
 
-Herdr already lets you split panes and run agents side by side — and other
-plugins (e.g. Walkietalkie) do generic orchestrator/worker delegation. This
-plugin is **spec-driven**: the plan is a real OpenSpec change, so the whole loop
-has contracts a chat handoff doesn't.
+### 1. Install the plugin
 
-- **The tasks file is the contract.** The implementer receives `tasks.md`
-  checkboxes, not a chat summary — nothing gets lost in paraphrase.
-- **Verification is mechanical.** `openspec validate`, task counts, your test
-  and lint commands — checked every loop, not trusted.
-- **Cost-aware apply.** Auto model mode sizes the implementer to the change:
-  a 3-task fix gets the flash/haiku tier, a 60-task epic gets the big model.
-- **Nothing archives unattended.** The loop can run itself; the archive decision
-  never does.
-- **You can see all of it.** The twin-column monitor shows handoffs as arrows,
-  implementer progress per task, and every gate.
-
-## Install
-
-**From the Herdr plugin index** (once published — this repo carries the
-`herdr-plugin` topic and a parseable `herdr-plugin.toml`):
+From GitHub (official Herdr plugin registry via the `herdr-plugin` topic):
 
 ```bash
-herdr plugin install <owner>/herdr-openspec-flow
+herdr plugin install rendotzen/herdr-openspec-flow
 ```
 
-**From a local checkout** (development):
+Optional — install the `openspec-orchestrator` skill into your global agent skill directories (`~/.agents/skills/`, `~/.claude/skills/`, `~/.gemini/config/skills/`):
 
 ```bash
-herdr plugin link /path/to/herdr-openspec-flow
-
-# install the orchestrator skill where agents look for skills
-scripts/link-skill.sh install     # or: status | uninstall
-
-# add first-class Kimchi support to the OpenSpec CLI (see below)
-scripts/patch-openspec-kimchi.sh apply
+herdr plugin action invoke openspec-flow.install-skill
 ```
 
-Then, from the project pane you want the flow in:
+*(Note: the launcher also passes the skill path directly to the orchestrator at kickoff, so the workflow works even if you skip this step.)*
+
+For local development from a checkout:
 
 ```bash
-herdr plugin action invoke openspec-flow.start
+git clone https://github.com/rendotzen/herdr-openspec-flow.git
+herdr plugin link ./herdr-openspec-flow
 ```
 
-Or bind a key in `~/.config/herdr/config.toml`:
+### 2. Optional keybinding
+
+Add this to `~/.config/herdr/config.toml` to launch the flow with a shortcut:
 
 ```toml
 [[keys.command]]
 key = "prefix+o"
 type = "plugin_action"
 command = "openspec-flow.start"
-description = "openspec flow"
+description = "OpenSpec Flow"
 ```
 
-## What the launcher asks
+### 3. Start a workflow
 
-1. **Autonomy mode**
-   - `1` **Fully autonomous** — agents run with permission prompts bypassed;
-     explore → propose → apply → verify → loop, then the finish menu.
-   - `2` **Stage-gated** — the same, but it confirms after explore, after the
-     proposal, before apply, and after verification.
-   - `3` **Hybrid approval** — confirm after the proposal, then run the
-     apply → verify loop autonomously.
-2. **Agent combo** — eight presets over `agy`, `claude`, `codex`, `opencode`,
-   and the pi/kimchi family. Preset 7 runs `pi` with **GLM 5.3** as
-   orchestrator and **GLM 5.3 Flash** as implementer. Preset 8 runs two
-   `opencode` agents on the **free models**: `deepseek-v4.1-flash-free` (high
-   reasoning) proposes, `mimo-v2.6-flash-free` applies — the whole flow costs
-   nothing. Because opencode's TUI takes no `--model` flag, the launcher pins
-   each agent's model through a per-agent `OPENCODE_CONFIG` file injected as
-   pane env.
-3. **Implementer model** — preset default (starts right away), or
-   [auto](#implementer-model-selection) (deferred until the proposal exists,
-   then sized to the change).
-4. **Monitor view** — the twin-column sectioned view, or the append-only stream.
-5. **Intent** — the change request in plain language, or blank to have the
-   orchestrator ask.
-
-The launcher then resolves your project, checks it has an OpenSpec root, and
-builds the layout. If the pane you launched from is already running something
-(an editor, another agent), the flow is built in a **new tab of the same
-workspace** instead of overwriting your work.
-
-### Permissions (YOLO)
-
-In mode `1` the agents are launched with their CLI's own permission bypass, so
-an autonomous run never stalls on an approval dialog. The flag per kind, taken
-from each CLI's `--help`:
-
-| Kind | Flag |
-| --- | --- |
-| `claude` | `--dangerously-skip-permissions` |
-| `agy` | `--dangerously-skip-permissions` |
-| `codex` | `--dangerously-bypass-approvals-and-sandbox` |
-| `opencode` | `--auto` |
-
-Modes `2` and `3` keep normal prompts, since the human is in the loop there.
-`--yolo` forces it on for any mode and `--no-yolo` forces it off. The launcher
-prints the exact flags it is about to use before it starts anything, and records
-a `permissions` event in the flow log.
-
-**The pi/kimchi family (preset 7) has no bypass flag.** `pi` — the Node build
-of the kimchi family, same version and same config as your `kimchi` binary —
-accepts neither `--yolo` nor `--auto`; those exist only in the compiled kimchi
-binary, which Herdr cannot start or track (it is not a supported kind, and its
-state extension does not load in the compiled build). Preset 7 therefore runs
-`pi` with `--approve` (trust project-local files) plus the model selection, and
-if the agent prompts for a permission mid-flow the handoff reports `blocked`
-and you answer in the pane. The panes are also given
-`PI_CODING_AGENT_DIR=~/.config/kimchi/harness`, without which `pi` cannot see
-kimchi's models or auth.
-
-`codex`'s flag is documented by its authors as "intended solely for running in
-environments that are externally sandboxed". Herdr panes are not sandboxed,
-and the implementer edits your real repository — treat that pair accordingly.
-
-### Implementer model selection
-
-The implementer does the mechanical part — implementing tasks from `tasks.md` —
-so it rarely needs the orchestrator's model. With **auto** model selection the
-launcher still splits the implementer pane but does not start the agent in it.
-Once the proposal exists, the orchestrator runs:
+Focus any pane inside your project directory and run:
 
 ```bash
-"$OPENSPEC_FLOW_CTL" pick-impl
+herdr plugin action invoke openspec-flow.start
 ```
 
-which measures the recorded change and starts the implementer with a model tier
-chosen from **fixed rules** — deterministic, no AI decides:
+An interactive popup opens and asks for:
 
-| Tier | Rule (first match wins) | Model examples |
+1. **Autonomy mode**
+   - `1` **Fully autonomous** — permission prompts bypassed (except `pi`, which has no bypass flag); runs `explore → propose → apply → verify → loop`, then opens the finish menu.
+   - `2` **Stage-gated** — confirms after explore, after proposal, before apply, and after verification.
+   - `3` **Hybrid approval** *(default)* — confirms once after the proposal, then runs `apply → verify` autonomously.
+2. **Agent preset** (`orchestrator ← left | implementer → right`):
+   - `1`: `agy` + `opencode` *(default)*
+   - `2`: `claude` + `opencode`
+   - `3`: `codex` + `opencode`
+   - `4`: `claude` + `codex`
+   - `5`: `agy` + `codex`
+   - `6`: `codex` + `agy`
+   - `7`: `pi` (`glm-5.3`) + `pi` (`glm-5.3-flash`) — shares `~/.config/kimchi/harness`
+   - `8`: `opencode` (`deepseek-v4.1-flash-free#high`) + `opencode` (`mimo-v2.6-flash-free`) — all-free flow
+3. **Implementer model**
+   - `1` **Preset default** — starts immediately with the preset's model.
+   - `2` **Auto rule-based** — defers launching the implementer until the proposal exists, then sizes it deterministically via `openspec-flow-ctl pick-impl`.
+4. **Monitor view**
+   - `1` **Twin columns** *(default)* — live `ORCHESTRATOR | IMPLEMENTER` view with directional handoff arrows.
+   - `2` **Arrow stream** — append-only chronological log (preserves terminal scrollback).
+5. **Change intent** — plain-language description, or blank to let the orchestrator ask in its pane.
+
+If the pane you launched from is busy, the plugin builds the 3-pane topology in a **new tab** of the same workspace instead of touching your active process. If the project has no `openspec/` root yet, it offers to initialize one.
+
+### 4. Monitor, inspect, and finish
+
+```bash
+# Check live session & OpenSpec change status
+herdr plugin action invoke openspec-flow.status
+
+# Diagnose environment, OpenSpec root, implementer state, and routing keys
+herdr plugin action invoke openspec-flow.doctor
+
+# Replay a session log anytime
+python3 bin/flow-monitor.py --log .herdr/openspec-flow.log --state .herdr/openspec-flow.json --grouped --once
+```
+
+When verification passes, the orchestrator runs `openspec-flow-ctl finish <change>` and stops so **you** decide:
+
+1. **archive** — `openspec-flow-ctl archive <change>`
+2. **rework** — revise planning artifacts, add tasks, hand back to the implementer, and re-verify
+3. **re-verify** — re-run checks
+
+Configure project test/lint commands so `verify` executes them automatically:
+
+```bash
+export OPENSPEC_FLOW_TEST_CMD="npm test"
+export OPENSPEC_FLOW_LINT_CMD="npm run lint"
+```
+
+### 5. Uninstall
+
+```bash
+herdr plugin uninstall openspec-flow   # if installed from GitHub
+herdr plugin unlink openspec-flow      # if linked locally
+```
+
+## Implementer Model Tiering
+
+In `--impl-model auto` mode, `openspec-flow-ctl pick-impl` measures the proposal and selects a fixed tier deterministically:
+
+| Tier | Rule (first match wins) | Built-in Examples |
 | --- | --- | --- |
-| `light` | ≤ 4 tasks **and** no design.md **and** no delta specs | pi → `glm-5.3-flash`; claude → `haiku` |
-| `heavy` | > 12 tasks, or design.md ≥ 150 lines, or ≥ 4 delta spec files | pi → `glm-5.3`; claude → `opus` |
-| `standard` | everything else | pi → `glm-5.3-flash`; claude → `sonnet` |
-| `preset` | change not found / zero trackable tasks — guess nothing | the preset's own model |
+| `light` | ≤ 4 tasks, no `design.md`, and 0 delta specs | `pi`: `glm-5.3-flash` · `claude`: `haiku` · `opencode`: `mimo-v2.6-flash-free` |
+| `heavy` | > 12 tasks, `design.md` ≥ 150 lines, or ≥ 4 delta specs | `pi`: `glm-5.3` · `claude`: `opus` · `opencode`: `deepseek-v4.1-flash-free#high` |
+| `standard` | everything else | `pi`: `glm-5.3-flash` · `claude`: `sonnet` · `opencode`: `mimo-v2.6-flash-free` |
+| `preset` | missing/zero trackable tasks | preset's own default |
 
-Kinds without a built-in model table (`codex`, `opencode`, `agy`) start with
-their CLI's own default. Override any tier per project with
-`<project>/.herdr/openspec-flow.models.json`:
+Override any tier per project in `<project>/.herdr/openspec-flow.models.json`:
 
 ```json
 {
@@ -186,227 +171,110 @@ their CLI's own default. Override any tier per project with
 }
 ```
 
-An entry only needs to exist for the tier/kind you want to change; everything
-else falls back to the built-ins. The chosen tier and model are recorded in the
-session state and shown by `ctl status` and the flow monitor. In `default`
-model mode `pick-impl` is a no-op — the launcher started the implementer with
-the preset's model already.
+### How Preset 8 pins OpenCode models
 
-### The finish step
+Because the OpenCode TUI takes no `--model` flag and ignores `OPENCODE_CONFIG` env vars, Preset 8 writes project-local config files (`agent.build`):
 
-Verification passing does **not** archive the change. The orchestrator runs:
+- Orchestrator: `<project>/.opencode/opencode.json`
+- Implementer: `<project>/planning/.opencode/opencode.json` (the implementer pane starts in `planning/`, where the nearest config wins)
 
-```bash
-"$OPENSPEC_FLOW_CTL" finish <change>
-```
+Existing config files are left untouched. In `auto` mode, `pick-impl` rewrites the implementer's config only on a real launch (never on `--dry-run`).
 
-and then acts on your answer:
+## Permissions (YOLO Mode)
 
-1. **archive** — satisfied; `openspec archive <change>` (the only archiving path)
-2. **rework** — it revises the planning artifacts, adds tasks, hands them back
-   to the implementer and verifies again
-3. **re-verify** — just re-run the checks
+Mode `1` launches agents with their CLI's permission-bypass flag (`--yolo` / `--no-yolo` override for any mode):
 
-Note that `openspec update` is **not** a revision step: it regenerates the AI
-tool instruction files and does not touch a change.
-
-| Flag | Effect |
+| Kind | Flag |
 | --- | --- |
-| `--mode <1\|2\|3>` `--preset <1-8>` `--intent <text>` | skip the menu |
-| `--impl-model default\|auto` | implementer starts now with the preset's model (**default**), or is deferred until the proposal exists and sized to the change |
-| `--init` / `--no-init` | create an OpenSpec root without asking / never create one |
-| `--cwd <path>` `--caller-pane <id>` | override what gets resolved |
-| `--max-loops <n>` | circuit-breaker cap (default 5) |
-| `--no-monitor` | skip the monitor pane |
-| `--yolo` / `--no-yolo` | force permission bypass on/off (default: on for mode 1) |
-| `--monitor-view grouped\|stream` | sectioned twin-column view (**default**) or one append-only arrow stream |
-| `--yes` | skip the confirmation prompt |
-| `--dry-run` | print the plan, touch nothing |
+| `claude`, `agy` | `--dangerously-skip-permissions` |
+| `codex` | `--dangerously-bypass-approvals-and-sandbox` |
+| `opencode` | `--auto` |
+| `pi` | *(none — uses `--approve` to trust project files; may still prompt mid-flow)* |
 
-## The two monitor views
+> **Security note:** Herdr panes are not sandboxed. Only enable YOLO mode when you trust the repository and scope.
 
-`flow-monitor.py` renders the session event log in one of two ways. Both read
-the same append-only log, so you can replay either one at any time:
-
-**`--grouped` (default)** — `ORCHESTRATOR` on the left, `IMPLEMENTER` on the
-right, with cross-agent handoffs drawn as arrows at the divider:
-
-```
-| [17:33:12] proposal  change registered  |                                  |
-| [17:34:05] loop #1 ─────────────────────┼────> IMPLEMENTER  handoff        |
-|                                         | [17:36:48] progress 1.1-1.2 done |
-| [17:38:44] <────────────────────────────┼── completed: all tasks ticked    |
-```
-
-Rows stay in a single merged chronology — only the column differs — so a retry
-stays visibly adjacent to the failure that caused it. The newest event is also
-echoed at full width in a footer, since each column is only half the pane.
-Trade-off: it redraws in place, so the pane keeps no scrollback.
-
-**`--stream`** — one chronological arrow log (`── ORCHESTRATOR ──> …`),
-append-only, so the pane keeps full scrollback. Pick it with
-`--monitor-view stream`, or `OPENSPEC_FLOW_MONITOR_VIEW=stream`.
-
-The implementer column is filled by `openspec-flow-ctl note "<progress>"`, which
-the handoff prompt asks the implementer to call as it finishes tasks. Without
-those events a column can only show that the agent settled.
-
-## OpenSpec project setup
-
-If the launcher finds no `openspec/` root it offers to create one:
-
-```
-No OpenSpec root in /path/to/project.
-Initialise it now with tools: antigravity,opencode,kimchi ? [Y/n]
-```
-
-The tool list comes from your preset (`agy` → `antigravity`; `claude`, `codex`
-and `opencode` use their own id) plus `kimchi`. Nothing is written without
-confirmation unless you pass `--init`. Override the whole list with
-`OPENSPEC_FLOW_INIT_TOOLS`.
-
-### Kimchi & Pi support
-
-OpenSpec 1.17 ships a native adapter for `pi` (the Node build of the kimchi
-family), which writes to `.pi/skills/`. However, it ships **no Kimchi adapter**:
-`openspec init --tools kimchi` fails with `Invalid tool(s)`, and the nearest
-alias (`kimi`) writes to `.kimi/`, which Kimchi does not read. Kimchi reads
-project skills from `.kimchi/skills/`.
-
-`scripts/patch-openspec-kimchi.sh` adds a first-class `Kimchi` tool to the
-installed CLI. OpenSpec's entire registry is one exported array — `AI_TOOLS` in
-`dist/core/config.js` — from which `--tools` validation
-(`getToolsWithSkillsDir()`), the interactive picker, and the skills output path
-(`path.join(project, tool.skillsDir, 'skills')`) all derive. So one entry is a
-complete adapter:
-
-```js
-{ name: 'Kimchi', value: 'kimchi', available: true, successLabel: 'Kimchi', skillsDir: '.kimchi' },
-```
+## Launcher CLI Flags
 
 ```bash
-scripts/patch-openspec-kimchi.sh status   # is it patched?
-scripts/patch-openspec-kimchi.sh apply    # patch (idempotent)
-scripts/patch-openspec-kimchi.sh revert   # restore the backup
+bin/openspec-flow-launcher \
+  --mode <1|2|3> \
+  --preset <1-8> \
+  --impl-model <default|auto> \
+  --intent "<change description>" \
+  --monitor-view <grouped|stream> \
+  --max-loops <n> \
+  --init | --no-init \
+  --yolo | --no-yolo \
+  --no-monitor \
+  --yes \
+  --dry-run
 ```
 
-`openspec init . --tools kimchi` then works and `kimchi` appears in the
-interactive picker, producing:
+## Optional: Native Kimchi Support for OpenSpec
 
-```
-openspec/{config.yaml, changes/, changes/archive/, specs/}
-.kimchi/skills/openspec-{explore,propose,apply-change,archive-change,update-change,sync-specs}/SKILL.md
-```
-
-**Caveat — the standalone binary.** OpenSpec's standalone installer ships a
-compiled binary that cannot be patched, and if it comes first on PATH it
-**shadows** the npm install (the patch reports PATCHED while the default
-`openspec` command ignores it). `patch-openspec-kimchi.sh status` detects this
-and warns. Make sure `command -v openspec` resolves to the npm install before
-patching. The launcher tolerates an unpatched CLI either way: it drops `kimchi`
-from the tool list, warns, and continues.
-
-Kimchi registers no slash-command adapter, so the CLI reports
-`Commands skipped for: kimchi (no adapter)` — expected, since Kimchi consumes
-skills rather than OpenSpec's command files.
-
-The script edits a **globally installed npm package**, so a later
-`npm i -g @fission-ai/openspec` overwrites it — re-run `apply` after an upgrade.
-The launcher tolerates an unpatched CLI: it drops `kimchi` from the tool list,
-warns, and continues, so the flow never depends on the patch being present.
-
-## The loop
-
-| Phase | Owner | Driven by |
-| --- | --- | --- |
-| explore | orchestrator | `openspec list`, `openspec show` |
-| propose | orchestrator | `openspec new change`, `openspec instructions <artifact>` |
-| apply | **implementer** | `openspec instructions apply`, then implements |
-| verify | orchestrator | `openspec validate`, task counts, your test/lint commands |
-| archive | orchestrator | `openspec archive <change> -y` |
-
-Handoff is Herdr-native: `herdr agent prompt implementer … --wait` blocks until
-the worker settles to `idle`, `done` or `blocked`.
-
-**Circuit breaker.** The loop is capped (default 5 cycles). Past the cap the
-helper refuses to start another cycle, marks the session `stalled`, and prints
-an alert in the monitor instead of spinning forever.
-
-**Verification** (`bin/openspec-flow-ctl verify`) checks that the change
-validates, that `tasks.md` is fully ticked off, and — when you configure them —
-that your tests and linters pass:
+OpenSpec natively supports `pi` but not `kimchi` (`.kimchi/skills/`). To patch a globally installed npm `@fission-ai/openspec` package:
 
 ```bash
-export OPENSPEC_FLOW_TEST_CMD="npm test"
-export OPENSPEC_FLOW_LINT_CMD="npm run lint"
+scripts/patch-openspec-kimchi.sh status   # check patch status
+scripts/patch-openspec-kimchi.sh apply    # apply idempotently
+scripts/patch-openspec-kimchi.sh revert   # restore backup
 ```
 
-Unset commands are reported as *skipped*, never silently passed.
+Re-run `apply` after upgrading `@fission-ai/openspec`. If OpenSpec is unpatched (or shadowed by the standalone binary), the launcher drops `kimchi`, warns, and continues cleanly.
 
-## Files
+## Future Scope: Decision-Model Auto-Routing (JEV / Drex)
+
+> **Planned for v0.3 (not yet active).** Full design note: [`docs/decision-model-routing.md`](docs/decision-model-routing.md).
+
+A planned lightweight routing layer will optionally use System One decision models — **JEV** (TypeSafe AI) or **Drex** (Nace.AI) — to automatically switch model tiers at each execution stage (`explore`, `propose`, `apply`, `verify`, `rework`) whenever an API key is provided:
+
+- Set `JEV_API_KEY` or `DREX_API_KEY` (also accepting `DREXX_API_KEY` as an alias).
+- Optional selector: `OPENSPEC_FLOW_DECISION_PROVIDER=auto|jev|drex|none`.
+- Zero-dependency fallback: when no key is set (or on timeout/error), existing deterministic rule-based tiering runs unchanged.
+- Keys are read strictly from the environment and are never written to `.herdr/` state or logs.
+
+`openspec-flow-ctl doctor` already detects whether these keys are configured without exposing their values.
+
+## Testing
+
+Run the offline smoke & regression suite (zero network calls, uses temporary directories and stub binaries):
+
+```bash
+bash tests/test_flow.sh
+```
+
+## Architecture & Repository Layout
 
 | Path | Role |
 | --- | --- |
-| `herdr-plugin.toml` | manifest: actions `openspec-flow.{start,status,doctor}`, the `launcher` popup pane |
-| `bin/openspec-flow-start` | action entrypoint; resolves the project and opens the launcher popup |
-| `bin/openspec-flow-launcher` | interactive menu (`--mode/--preset/--intent/--dry-run`) and topology builder |
-| `bin/openspec-flow-ctl` | session helper: `handoff`, `pick-impl`, `verify`, `archive`, `gate`, `stall`, `status`, `doctor` |
-| `bin/flow-monitor.py` | ASCII flow visualizer (stdlib only) |
-| `scripts/event-emitter.sh` | appends structured flow events (JSON Lines) |
-| `scripts/link-skill.sh` | installs the skill into agent configs |
-| `scripts/patch-openspec-kimchi.sh` | adds native `kimchi` support to the OpenSpec CLI |
-| `skills/openspec-orchestrator/SKILL.md` | the orchestrator's instructions |
+| `herdr-plugin.toml` | Herdr manifest: actions `start`, `status`, `doctor`, `install-skill`, popup `launcher` |
+| `bin/openspec-flow-start` | Action entrypoint; resolves caller project dir and opens launcher popup |
+| `bin/openspec-flow-launcher` | Interactive menu, OpenSpec auto-init, 3-pane topology builder |
+| `bin/openspec-flow-ctl` | Reliable loop helper: `handoff`, `pick-impl`, `verify`, `archive`, `gate`, `finish`, `stall`, `status`, `doctor` |
+| `bin/flow-monitor.py` | Live ASCII visualizer (Python stdlib only; `--grouped` and `--stream`) |
+| `scripts/event-emitter.sh` | Structured JSON Lines event emitter |
+| `scripts/link-skill.sh` | Installs `openspec-orchestrator` into agent skill directories |
+| `scripts/patch-openspec-kimchi.sh` | Optional native `kimchi` tool patch for `@fission-ai/openspec` |
+| `skills/openspec-orchestrator/SKILL.md` | Orchestrator agent instructions (OpenSpec 2.x contract) |
+| `docs/decision-model-routing.md` | Future scope spec for JEV / Drex decision-model auto-routing |
+| `tests/test_flow.sh` | Offline smoke & regression tests (also run in GitHub Actions CI) |
 
-Session state and events live in `<project>/.herdr/` (gitignored):
+Session state and event logs are stored per project in `.herdr/` (gitignored):
 
-- `.herdr/openspec-flow.json` — mode, agents, panes, change id, loop count
-- `.herdr/openspec-flow.log` — the event stream the monitor renders
+- `.herdr/openspec-flow.json` — mode, agents, panes, active change, loop count
+- `.herdr/openspec-flow.log` — JSON Lines event stream rendered by the monitor
 
-Useful commands:
+## Troubleshooting
 
-```bash
-herdr plugin action invoke openspec-flow.status   # session + change status
-herdr plugin action invoke openspec-flow.doctor   # diagnose the environment
-"$OPENSPEC_FLOW_CTL" verify <change>              # run the verification criteria
-```
+- **`HERDR_ENV != 1`:** Run actions inside an active Herdr pane (`herdr plugin action invoke openspec-flow.start`).
+- **`openspec` not found / `No OpenSpec root`:** Install `@fission-ai/openspec` or pass `--init` when launching.
+- **Implementer stuck at approval prompt:** Exit code `4` (`blocked`). Inspect the implementer pane directly and answer the prompt.
+- **Loop stopped at circuit breaker:** Exit code `3` (`stalled`). Inspect `herdr plugin action invoke openspec-flow.status`, fix or refine `tasks.md`, and re-run.
 
-## OpenSpec 2.0 compatibility
+## OpenSpec 2.x Compatibility
 
-OpenSpec 2.0.0 (released 2026-11-11) is supported. Everything this plugin
-drives is unchanged in 2.0: `new change`, `instructions <artifact|apply>`,
-`status`, `list`, `show`, `validate`, `archive -y --json`, `init --tools`, and
-the whole artifact model (`proposal.md`, `design.md`, `specs/`, `tasks.md`,
-`.openspec.yaml`, `changes/archive/YYYY-MM-DD-<name>`, the
-`## ADDED|MODIFIED|REMOVED|RENAMED Requirements` delta headers, and `- [ ]` /
-`- [x]` task checkboxes).
+Verified against OpenSpec `2.4.1` (and compatible with `1.17+`): `new change`, `instructions <artifact|apply>`, `status`, `list`, `show`, `validate --json`, `archive -y --json`, and `init --tools`.
 
-What 2.0 changes, and what it means here:
+## License
 
-- **`/opsx:*` command files are removed** — skills-only delivery, installed in
-  the project's `.agents/skills/`. The orchestrator skill this plugin installs
-  (`scripts/link-skill.sh`) was already skills-based; nothing to migrate.
-- **`openspec config set delivery` is retired** — it warns and changes nothing.
-  Older instructions that suggested switching delivery early are gone from the
-  skill; do not rely on the setting.
-- **Amazon Q tool dropped** (`--tools amazon-q` maps to `kiro`). Not used by any
-  preset here.
-- **The Kimchi patch survives 2.0** — `AI_TOOLS` keeps its entry shape and the
-  `value: 'kilocode'` anchor (`scripts/patch-openspec-kimchi.sh` re-verified).
-  Re-run `apply` after upgrading the CLI, as always. Note 2.0 moved `kimi`'s
-  output dir to `.kimi-code/`; the Kimchi entry is unaffected (it defines its
-  own `.kimchi`).
-- npm installs of 2.0 need Node ≥ 22.12, or use the standalone installer.
-
-## Note on the OpenSpec command surface
-
-`Architecture.md` §2–3 is written against `openspec explore` / `propose` /
-`apply`, which **do not exist** in OpenSpec 1.6.0. This implementation maps that
-intent onto the real CLI: exploration is agent reasoning plus `openspec list` /
-`show`; proposing is `openspec new change` followed by
-`openspec instructions {proposal,specs,design,tasks}`; and "apply" is
-`openspec instructions apply`, which the *implementer* consumes. Only
-`openspec archive` matches the original doc as written. See the Decision Log in
-the implementation notes.
-
-Full per-session reference for the planning agent:
-`skills/openspec-orchestrator/SKILL.md`.
+[MIT](LICENSE)

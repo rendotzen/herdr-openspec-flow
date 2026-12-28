@@ -187,6 +187,17 @@ cmd_doctor() {
   else
     printf '  %-22s %s\n' "implementer" "(not set)"
   fi
+  # Future-scope (v0.3) decision-model provider detection — never print values.
+  local dm_detected=""
+  [ -n "${JEV_API_KEY:-}" ] && dm_detected="JEV"
+  if [ -n "${DREX_API_KEY:-}" ] || [ -n "${DREXX_API_KEY:-}" ]; then
+    dm_detected="${dm_detected:+$dm_detected, }Drex"
+  fi
+  if [ -n "$dm_detected" ]; then
+    printf '  %-22s %s\n' "decision router" "$dm_detected key detected (future scope v0.3; deterministic tiers active)"
+  else
+    printf '  %-22s %s\n' "decision router" "not configured (using deterministic rule-based tiers)"
+  fi
   echo
   [ "$ok" = 0 ] && echo "  ready." || echo "  action needed (see above)."
   return "$ok"
@@ -262,7 +273,10 @@ impl_tier_for() {  # <change-id> → "tier|total|design_lines|delta_files"
   root=$(cd "$p" && openspec status --change "$change" --json 2>/dev/null \
          | jq -r '.changeRoot // empty' 2>/dev/null || true)
   [ -n "$root" ] || root="openspec/changes/$change"
-  croot="$p/$root"
+  case "$root" in
+    /*) croot="$root" ;;
+    *)  croot="$p/$root" ;;
+  esac
   if [ -f "$croot/design.md" ]; then
     design_lines=$(wc -l < "$croot/design.md" 2>/dev/null || echo 0)
   fi
@@ -272,7 +286,7 @@ impl_tier_for() {  # <change-id> → "tier|total|design_lines|delta_files"
   # Unknown/zero task counts say nothing about size — fall back to the preset's
   # own model rather than guessing.
   local tier
-  if [ -z "$total" ] || [ "$total" = "null" ] || [ "$total" -eq 0 ]; then
+  if ! [[ "$total" =~ ^[0-9]+$ ]] || [ "$total" -eq 0 ]; then
     tier="preset"
   elif [ "$total" -le 4 ] && [ "$design_lines" -eq 0 ] && [ "$delta_files" -eq 0 ]; then
     tier="light"
@@ -336,24 +350,14 @@ cmd_pick_impl() {
   # selection is delivered by rewriting the implementer's config file, and
   # passing no CLI args. (CLI-arg overrides in the models.json do not apply to
   # opencode kinds.)
+  local oc_cfg="" oc_ref=""
   if [ "$kind" = "opencode" ]; then
-    local oc_cfg; oc_cfg=$(state_get '.implementer.oc_cfg // empty')
+    oc_cfg=$(state_get '.implementer.oc_cfg // empty')
     if [ -n "$oc_cfg" ]; then
-      local ref
       case "$tier" in
-        heavy) ref="opencode/deepseek-v4.1-flash-free#high" ;;
-        *)     ref="opencode/mimo-v2.6-flash-free" ;;
+        heavy) oc_ref="opencode/deepseek-v4.1-flash-free#high" ;;
+        *)     oc_ref="opencode/mimo-v2.6-flash-free" ;;
       esac
-      local id="${ref%%#*}" variant="" agent_json
-      [ "$id" != "$ref" ] && variant="${ref#*#}"
-      if [ -n "$variant" ]; then
-        agent_json=$(printf '{ "model": "%s", "variant": "%s" }' "$id" "$variant")
-      else
-        agent_json=$(printf '{ "model": "%s" }' "$id")
-      fi
-      printf '{\n  "$schema": "https://opencode.ai/config.json",\n  "model": "%s",\n  "agent": { "build": %s }\n}\n' \
-        "$id" "$agent_json" > "$oc_cfg" \
-        || die "could not rewrite the opencode config at $oc_cfg"
       pass_json="[]"
     fi
   fi
@@ -361,11 +365,25 @@ cmd_pick_impl() {
   echo "change        : $change  ($total tasks, design $design_lines lines, $delta_files delta spec(s))"
   echo "tier          : $tier"
   echo "model args    : $pass_json  (kind: $kind)"
+  [ -n "$oc_ref" ] && echo "opencode model: $oc_ref  (config: $oc_cfg)"
   echo "agent         : $agent in pane $pane"
 
   if [ "$dry_run" = 1 ]; then
     echo "dry run: the implementer was not started."
     return 0
+  fi
+
+  if [ -n "$oc_cfg" ] && [ -n "$oc_ref" ]; then
+    local id="${oc_ref%%#*}" variant=""
+    [ "$id" != "$oc_ref" ] && variant="${oc_ref#*#}"
+    mkdir -p "$(dirname "$oc_cfg")" || die "could not create config dir for $oc_cfg"
+    jq -n --arg id "$id" --arg variant "$variant" '{
+      "$schema": "https://opencode.ai/config.json",
+      model: $id,
+      agent: {
+        build: (if $variant != "" then { model: $id, variant: $variant } else { model: $id } end)
+      }
+    }' > "$oc_cfg" || die "could not rewrite the opencode config at $oc_cfg"
   fi
 
   need_herdr
@@ -392,7 +410,12 @@ cmd_pick_impl() {
 
   # The chosen tier/model travels in state so status, the finish menu and the
   # monitor can show what the implementer is actually running.
-  local model_desc; model_desc=$(jq -r 'if length == 0 then "kind default" else join(" ") end' <<<"$pass_json")
+  local model_desc
+  if [ -n "$oc_ref" ]; then
+    model_desc="$oc_ref"
+  else
+    model_desc=$(jq -r 'if length == 0 then "kind default" else join(" ") end' <<<"$pass_json")
+  fi
   state_set --arg t "$tier" --arg m "$model_desc" \
     '.implementer.started = true | .implementer.tier = $t | .implementer.model = $m' >/dev/null 2>&1 || true
   state_set '.status = "applying"' >/dev/null 2>&1 || true
@@ -515,14 +538,20 @@ cmd_verify() {
   if [ -z "$vjson" ]; then
     echo "   ERROR: openspec validate produced no output"
     fail=1
+  elif ! jq -e 'type == "object" and ((.items // []) | type == "array") and ((.items // []) | length > 0)' <<<"$vjson" >/dev/null 2>&1; then
+    echo "   ERROR: openspec validate returned invalid or empty JSON"
+    fail=1
   else
     local bad
-    bad=$(jq -r '[.items[]? | select(.valid == false)] | length' <<<"$vjson" 2>/dev/null || echo 0)
-    if [ "${bad:-0}" = "0" ]; then
+    bad=$(jq -r '[.items[] | select(.valid == false)] | length' <<<"$vjson" 2>/dev/null) || bad=""
+    if [ "$bad" = "0" ]; then
       echo "   ok: valid"
-    else
+    elif [[ "$bad" =~ ^[0-9]+$ ]]; then
       echo "   FAIL: $bad invalid item(s)"
-      jq -r '.items[]? | select(.valid == false) | .issues[]? | "     - [\(.level)] \(.path): \(.message)"' <<<"$vjson" 2>/dev/null
+      jq -r '.items[] | select(.valid == false) | .issues[]? | "     - [\(.level)] \(.path): \(.message)"' <<<"$vjson" 2>/dev/null
+      fail=1
+    else
+      echo "   ERROR: could not evaluate validation result"
       fail=1
     fi
   fi
@@ -533,8 +562,8 @@ cmd_verify() {
   tjson=$(openspec list --json 2>/dev/null) || true
   total=$(jq -r --arg c "$change" '.changes[]? | select(.name == $c) | .totalTasks' <<<"$tjson" 2>/dev/null || echo "")
   done_=$(jq -r --arg c "$change" '.changes[]? | select(.name == $c) | .completedTasks' <<<"$tjson" 2>/dev/null || echo "")
-  if [ -z "$total" ] || [ "$total" = "null" ]; then
-    echo "   ERROR: change '$change' not found (or no tasks.md)"
+  if ! [[ "$total" =~ ^[0-9]+$ ]] || ! [[ "$done_" =~ ^[0-9]+$ ]]; then
+    echo "   ERROR: change '$change' not found (or invalid task counts)"
     fail=1
   elif [ "$total" -eq 0 ]; then
     echo "   ERROR: tasks.md has no trackable '- [ ]' checkboxes"

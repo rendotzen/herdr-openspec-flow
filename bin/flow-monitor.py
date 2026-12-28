@@ -11,7 +11,7 @@ arrive as SYSTEM status lines, so the stream can never overwrite or corrupt
 already-rendered events in a long-lived pane.
 
 Usage:
-  flow-monitor.py [--log PATH] [--state PATH] [--once] [--no-color]
+  flow-monitor.py [--log PATH] [--state PATH] [--grouped] [--once] [--no-color]
                   [--no-header] [--width N] [--poll SECONDS]
 """
 
@@ -432,10 +432,16 @@ def run_grouped(args, p: "Painter") -> int:
             return 0
 
     if args.once:
-        sec.draw(load_state(args.state))
+        if not sec.tty:
+            print(p.system(time.strftime("%H:%M:%S"), "waiting", f"no log at {args.log}"), flush=True)
+        else:
+            sec.draw(load_state(args.state))
         return 0
 
-    last_state = 0.0
+    try:
+        last_state = os.stat(args.state).st_mtime
+    except OSError:
+        last_state = 0.0
     last_size = None
     while not stop["flag"]:
         if fh is None:
@@ -572,8 +578,6 @@ def main() -> int:
 
         # No new data: poll for a state change and surface it as a status line.
         try:
-            import stat as _stat  # noqa: PLC0415  (local, small)
-
             mtime = os.stat(args.state).st_mtime
             if mtime > last_state_mtime:
                 first = last_state_mtime == 0.0
